@@ -1,6 +1,11 @@
-# Environment & Secrets
+# Environment & Secrets (never commit real keys!)
 .env
-.env.local
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+*credentials*.json
 
 # Virtual Environments
 venv/
