@@ -30,7 +30,7 @@ class AgentConfig:
     """Immutable configuration snapshot for an agent execution run."""
 
     google_api_key: str
-    model_name: str = "gemini-2.5-flash"
+    model_name: str = "gemini-3.8-flash"
     temperature: float = 0.2
     max_iterations: int = 3
     checkpoint_db_path: Path = DATA_DIR / "checkpoints.sqlite"
@@ -46,7 +46,7 @@ def load_config(
     variables and sensible defaults.
     """
     api_key = (api_key_override or os.getenv("GOOGLE_API_KEY", "")).strip()
-    model_name = (model_override or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip()
+    model_name = (model_override or os.getenv("GEMINI_MODEL", "gemini-3.8-flash")).strip()
 
     raw_max_iter = os.getenv("MAX_RESEARCH_ITERATIONS", "3")
     try:

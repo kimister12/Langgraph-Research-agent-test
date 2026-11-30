@@ -94,7 +94,7 @@ cp .env.example .env
 Edit `.env`:
 ```env
 GOOGLE_API_KEY=your_actual_gemini_api_key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.8-flash
 MAX_RESEARCH_ITERATIONS=3
 ```
 *(Alternatively, you can paste your API key directly into the Streamlit Web UI sidebar at runtime.)*

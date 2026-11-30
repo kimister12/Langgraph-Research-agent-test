@@ -7,7 +7,7 @@
 
 ## 1. System Architecture
 
-The Research Assistant is implemented as a cyclic, stateful graph (`StateGraph[ResearchState]`) using **LangGraph** and **Google Gemini (`gemini-2.5-flash`)**. Rather than relying on a single monolithic prompt loop, the system separates **strategic planning**, **iterative evidence gathering**, **fault-tolerant tool execution**, and **citation-grounded synthesis** across four distinct nodes and two conditional edges.
+The Research Assistant is implemented as a cyclic, stateful graph (`StateGraph[ResearchState]`) using **LangGraph** and **Google Gemini (`gemini-3.8-flash`)**. Rather than relying on a single monolithic prompt loop, the system separates **strategic planning**, **iterative evidence gathering**, **fault-tolerant tool execution**, and **citation-grounded synthesis** across four distinct nodes and two conditional edges.
 
 ```mermaid
 flowchart LR

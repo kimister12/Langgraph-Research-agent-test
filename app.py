@@ -47,6 +47,46 @@ if "pending_prompt" not in st.session_state:
 # Sidebar: Configuration, Thread Persistence & Fault Injection
 # ==============================================================================
 
+@st.cache_data(ttl=600, show_spinner=False)
+def get_available_gemini_models(api_key: str) -> list[str]:
+    """
+    Dynamically query Google's Gemini API for chat/tool-capable models available
+    on the user's API key, keeping `gemini-3.8-flash` first as recommended default.
+    """
+    defaults = ["gemini-3.8-flash", "gemini-3.1-pro", "gemini-3.1-flash-lite"]
+    if not api_key or api_key == "your_google_gemini_api_key_here":
+        return defaults
+
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+        excluded_terms = ("tts", "embedding", "imagen", "veo", "audio", "live", "aqa", "robotics")
+        discovered: list[str] = []
+        for m in client.models.list():
+            raw_name = getattr(m, "name", "") or ""
+            short_name = raw_name.removeprefix("models/")
+            if not short_name.startswith("gemini-"):
+                continue
+            if any(term in short_name.lower() for term in excluded_terms):
+                continue
+            actions = getattr(m, "supported_actions", None)
+            if actions and "generateContent" not in actions:
+                continue
+            discovered.append(short_name)
+
+        if discovered:
+            discovered = sorted(set(discovered), reverse=True)
+            if "gemini-3.8-flash" in discovered:
+                discovered.remove("gemini-3.8-flash")
+                return ["gemini-3.8-flash", *discovered]
+            return discovered
+    except Exception:
+        pass
+
+    return defaults
+
+
 base_cfg = load_config()
 
 with st.sidebar:
@@ -60,11 +100,17 @@ with st.sidebar:
         help="Loaded automatically from `.env` if set, or paste your Google AI Studio key here.",
     )
 
-    model_choice = st.selectbox(
+    available_models = [*get_available_gemini_models(api_key_input), "Custom model ID..."]
+    selected_option = st.selectbox(
         "Gemini Model",
-        options=["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"],
+        options=available_models,
         index=0,
+        help="Auto-discovers Gemini 3.x models enabled on your API key (`gemini-3.8-flash` recommended).",
     )
+    if selected_option == "Custom model ID...":
+        model_choice = st.text_input("Enter Custom Gemini Model ID", value="gemini-3.8-flash").strip()
+    else:
+        model_choice = selected_option
 
     max_iter = st.slider(
         "Max Tool Iterations per Turn",
