@@ -1,6 +1,6 @@
 # 🔬 LangGraph Research Assistant Agent
 
-An **AI Research Assistant Agent** built with **Python**, **LangGraph**, and **Google Gemini** for the **SuDu AI Internship Pre-Task Assessment**.
+An **AI Research Assistant Agent** built with **Python**, **LangGraph**, and **Google Gemini**.
 
 The agent decomposes complex research topics, dynamically orchestrates three complementary tools (**Live Web Search**, **Local Knowledge Base Document Retrieval**, and **ArXiv Academic Search**), persists multi-turn conversation state in **SQLite**, cites verified sources inline (`[1]`, `[2]`), and recovers gracefully from tool/network failures.
 
