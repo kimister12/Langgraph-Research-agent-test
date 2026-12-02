@@ -1,8 +1,8 @@
 """
 Centralized configuration management for the Research Assistant Agent.
 
-Supports active Free-Tier LLM providers (Google Gemini Free Tier, Groq Cloud
-Free Tier, and OpenRouter `:free` models) with zero deprecated model IDs.
+Supports modern Free-Tier LLM providers (Google Gemini 3.x Free Tier, Groq Cloud
+Free Tier, and OpenRouter `:free` models) with zero deprecated 1.x / 2.x model IDs.
 """
 
 from __future__ import annotations
@@ -12,7 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from dotenv import load_dotenv
 
-from src.llm_providers import FREE_PROVIDER_CATALOG, detect_provider_from_key
+from src.llm_providers import (
+    FREE_PROVIDER_CATALOG,
+    OUTDATED_GEMINI_PREFIXES,
+    detect_provider_from_key,
+)
+
+# Schema stamp used by Streamlit Cloud hot-reload guard to refresh `sys.modules`
+__CONFIG_SCHEMA_VERSION__ = 3
 
 # Resolve project root regardless of current working directory
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -33,10 +40,15 @@ class AgentConfig:
 
     provider: str = "gemini"
     api_key: str = ""
-    model_name: str = "gemini-3.5-flash-lite"
+    model_name: str = "gemini-3.8-flash"
     temperature: float = 0.2
     max_iterations: int = 3
     checkpoint_db_path: Path = DATA_DIR / "checkpoints.sqlite"
+
+    @property
+    def google_api_key(self) -> str:
+        """Backwards-compatible alias for `api_key`."""
+        return self.api_key
 
 
 def load_config(
@@ -47,9 +59,8 @@ def load_config(
 ) -> AgentConfig:
     """
     Build an AgentConfig using explicit overrides first, falling back to `.env`
-    variables and active free-tier defaults.
+    variables and modern free-tier defaults.
     """
-    # Auto-detect provider if user pasted a provider-prefixed key (`gsk_`, `sk-or-`, `AIza`)
     inferred = detect_provider_from_key(api_key_override or "")
     provider = (
         provider_override
@@ -66,9 +77,13 @@ def load_config(
     default_model = next(iter(provider_meta["models"].keys()))
     raw_model = (model_override or os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or default_model).strip()
 
-    # Guard against outdated/deprecated model names saved in old .env files
-    valid_models = set(provider_meta["models"].keys())
-    model_name = raw_model if raw_model in valid_models else default_model
+    # Block retired Gemini 1.x / 2.x strings if left in old environment variables
+    if provider == "gemini" and raw_model.lower().startswith(OUTDATED_GEMINI_PREFIXES):
+        model_name = default_model
+    elif raw_model:
+        model_name = raw_model
+    else:
+        model_name = default_model
 
     raw_max_iter = os.getenv("MAX_RESEARCH_ITERATIONS", "3")
     try:

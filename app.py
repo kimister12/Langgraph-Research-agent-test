@@ -1,33 +1,55 @@
 """
-Interactive Streamlit Web Application for the SuDu AI LangGraph Research Agent.
+Interactive Streamlit Web Application for the LangGraph Research Assistant Agent.
 
 Features:
-- Curated 100% Free-Tier LLM selector (Google Gemini Free Tier with automatic
-  503 failover, Groq Cloud Free Tier, and OpenRouter `:free` models)
+- All modern Free-Tier Google Gemini 3.x models (outdated 1.x/2.x removed) +
+  additional 100% Free-Tier models via Groq Cloud & OpenRouter (`:free`)
+- Hot-reload module guard so Streamlit Cloud deployments never hit stale `sys.modules`
 - Real-time LangGraph node streaming (`planner` -> `researcher` <-> `execute_tools` -> `responder`)
 - Durable multi-turn conversation threads backed by SQLite (`SqliteSaver`)
-- Interactive citation cards & execution trace inspector
 - One-click Fault Injection toggle to demonstrate graceful error handling live
-- Custom `.md` / `.txt` document upload into `knowledge_base/`
 """
 
 from __future__ import annotations
 
+import importlib
 import os
+import sys
 import uuid
 from typing import Any
 
 import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage
 
+# ==============================================================================
+# Streamlit Cloud Hot-Reload Guard: Refresh `sys.modules` when `src/*` updates
+# ==============================================================================
+import src.config as _cfg_mod
+
+if getattr(_cfg_mod, "__CONFIG_SCHEMA_VERSION__", 0) != 3:
+    for _mod_name in (
+        "src.llm_providers",
+        "src.config",
+        "src.state",
+        "src.tools",
+        "src.nodes",
+        "src.graph",
+    ):
+        if _mod_name in sys.modules:
+            importlib.reload(sys.modules[_mod_name])
+
 from src.config import KNOWLEDGE_BASE_DIR, load_config
 from src.graph import build_research_graph, list_saved_threads
-from src.llm_providers import FREE_PROVIDER_CATALOG, detect_provider_from_key
+from src.llm_providers import (
+    FREE_PROVIDER_CATALOG,
+    detect_provider_from_key,
+    discover_modern_free_gemini_models,
+)
 from src.nodes import extract_text_content
 from src.tools import get_simulate_web_error, set_simulate_web_error
 
 st.set_page_config(
-    page_title="SuDu AI — LangGraph Research Assistant",
+    page_title="LangGraph Research Assistant",
     page_icon="🔬",
     layout="wide",
 )
@@ -46,24 +68,31 @@ if "pending_prompt" not in st.session_state:
     st.session_state.pending_prompt = None
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def get_cached_gemini_free_models(api_key: str) -> dict[str, str]:
+    """Return modern non-deprecated Free-Tier Gemini 3.x+ models."""
+    return discover_modern_free_gemini_models(api_key)
+
+
 # ==============================================================================
 # Sidebar: Free-Tier Model Selector, SQLite Threads & Fault Injection
 # ==============================================================================
 
 base_cfg = load_config()
 provider_keys = list(FREE_PROVIDER_CATALOG.keys())
+current_prov = getattr(base_cfg, "provider", "gemini")
 
 with st.sidebar:
     st.title("⚙️ Agent Controls")
-    st.caption("100% Free-Tier Models Only (Outdated Models Removed)")
+    st.caption("Modern Free-Tier Models (Outdated 1.x/2.x Removed)")
 
-    default_prov_idx = provider_keys.index(base_cfg.provider) if base_cfg.provider in provider_keys else 0
+    default_prov_idx = provider_keys.index(current_prov) if current_prov in provider_keys else 0
     selected_provider = st.selectbox(
         "Free AI Provider",
         options=provider_keys,
         index=default_prov_idx,
         format_func=lambda k: FREE_PROVIDER_CATALOG[k]["label"],
-        help="All listed providers offer free API keys with no credit card required.",
+        help="Google Gemini 3.x Free Tier is default; Groq & OpenRouter free tiers are also built in.",
     )
 
     prov_meta = FREE_PROVIDER_CATALOG[selected_provider]
@@ -71,7 +100,7 @@ with st.sidebar:
     if "your_" in env_default_key:
         env_default_key = ""
 
-    st.caption(f"🔑 Free key link: [{prov_meta['env_var']}]({prov_meta['key_url']})")
+    st.caption(f"🔑 Get free key: [{prov_meta['env_var']}]({prov_meta['key_url']})")
 
     api_key_input = st.text_input(
         f"{prov_meta['env_var']} ({prov_meta['key_hint']})",
@@ -80,25 +109,29 @@ with st.sidebar:
         help=f"Loaded from `.env` if set, or paste your free key from {prov_meta['key_url']}.",
     )
 
-    # Auto-override provider if user pasted a key belonging to another supported free provider
     inferred_prov = detect_provider_from_key(api_key_input)
     effective_provider = inferred_prov or selected_provider
     if inferred_prov and inferred_prov != selected_provider:
         st.info(
-            f"Detected `{FREE_PROVIDER_CATALOG[inferred_prov]['label']}` key format — "
-            f"routing automatically to `{inferred_prov}`."
+            f"Detected `{FREE_PROVIDER_CATALOG[inferred_prov]['label']}` key — "
+            f"switched provider automatically."
         )
     effective_meta = FREE_PROVIDER_CATALOG[effective_provider]
 
-    model_ids = list(effective_meta["models"].keys())
+    if effective_provider == "gemini":
+        models_map = get_cached_gemini_free_models(api_key_input)
+    else:
+        models_map = effective_meta["models"]
+
+    model_ids = list(models_map.keys())
     model_choice = st.selectbox(
         "Free Model",
         options=model_ids,
         index=0,
-        format_func=lambda mid: effective_meta["models"][mid],
+        format_func=lambda mid: models_map.get(mid, mid),
         help=(
-            "Curated active free-tier models. On Gemini, temporary 503 spikes "
-            "automatically fail over across Flash-Lite / Flash endpoints."
+            "Shows all active modern Free-Tier Gemini 3.x models (plus automatic "
+            "failover to Flash-Lite if Google has a temporary 503 spike)."
         ),
     )
 
@@ -106,7 +139,7 @@ with st.sidebar:
         "Max Tool Iterations per Turn",
         min_value=1,
         max_value=5,
-        value=base_cfg.max_iterations,
+        value=getattr(base_cfg, "max_iterations", 3),
         help="Upper bound on `researcher <-> execute_tools` cycles to prevent runaway loops.",
     )
 
@@ -180,7 +213,7 @@ active_config = load_config(
 
 
 @st.cache_resource(show_spinner=False)
-def get_cached_graph(provider: str, api_key: str, model_name: str, db_path_str: str):
+def get_cached_graph_v3(provider: str, api_key: str, model_name: str, db_path_str: str):
     """Compile and cache the LangGraph state machine with SQLite persistence."""
     cfg = load_config(
         provider_override=provider,
@@ -246,16 +279,17 @@ with st.expander("🗺️ View LangGraph Architecture & Demo Prompts", expanded=
                 "executive comparison table and suggest 3 practical takeaways."
             )
 
-if not active_config.api_key or "your_" in active_config.api_key:
+effective_api_key = getattr(active_config, "api_key", "")
+if not effective_api_key or "your_" in effective_api_key:
     st.info(
         f"🔑 **Setup Required:** Enter your free **{effective_meta['label']}** key in the left sidebar "
         f"(get one free at {effective_meta['key_url']}) to start chatting with the Research Assistant."
     )
     st.stop()
 
-graph = get_cached_graph(
+graph = get_cached_graph_v3(
     active_config.provider,
-    active_config.api_key,
+    effective_api_key,
     active_config.model_name,
     str(active_config.checkpoint_db_path),
 )

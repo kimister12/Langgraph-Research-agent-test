@@ -1,19 +1,9 @@
 """
 Curated Free-Tier LLM Providers & Automatic 503/429 Failover Wrappers.
 
-Eliminates deprecated/paid-only models and supports three 100% Free-Tier providers:
-1. Google Gemini Free Tier (AI Studio):
-   - `gemini-3.8-flash` (primary agentic Flash)
-   - `gemini-3.5-flash-lite` (high-throughput / low-latency, minimal 503 spikes)
-   - `gemini-flash-latest` & `gemini-flash-lite-latest` (dynamic stable aliases)
-   Includes automatic failover across free Flash/Flash-Lite models whenever Google
-   returns temporary `503 UNAVAILABLE` or `429` high-demand errors.
-2. Groq Cloud Free Tier (`console.groq.com` — no credit card required):
-   - `llama-3.3-70b-versatile`
-   - `openai/gpt-oss-120b`
-3. OpenRouter Free Tier (`openrouter.ai` `:free` models — no credit card required):
-   - `meta-llama/llama-3.3-70b-instruct:free`
-   - `qwen/qwen3-235b-a22b:free`
+Keeps all modern, non-deprecated Google Gemini 3.x Free-Tier models (strictly
+filtering out retired `gemini-1.x` and `gemini-2.x` endpoints) alongside additional
+100% Free-Tier providers (Groq Cloud and OpenRouter `:free` models).
 """
 
 from __future__ import annotations
@@ -38,7 +28,7 @@ from pydantic import Field
 
 
 # ==============================================================================
-# Verified Active Free-Tier Model Catalogue (Zero Deprecated / Paid-Only Models)
+# Verified Active Free-Tier Model Catalogue (Outdated 1.x / 2.x Models Purged)
 # ==============================================================================
 
 FREE_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
@@ -48,10 +38,13 @@ FREE_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "key_url": "https://aistudio.google.com/app/apikey",
         "key_hint": "AIza...",
         "models": {
-            "gemini-3.5-flash-lite": "gemini-3.5-flash-lite (Free — Fastest & Least 503 Congestion)",
-            "gemini-3.8-flash": "gemini-3.8-flash (Free — Flagship Agentic Flash + Auto-Failover)",
-            "gemini-flash-lite-latest": "gemini-flash-lite-latest (Free — Auto-Updated Flash-Lite)",
-            "gemini-flash-latest": "gemini-flash-latest (Free — Auto-Updated Stable Flash)",
+            "gemini-3.8-flash": "Gemini 3.8 Flash (Free — Latest Agentic Flash)",
+            "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (Free — Fastest & Highest Quota)",
+            "gemini-3.7-flash": "Gemini 3.7 Flash (Free Tier)",
+            "gemini-3.5-flash": "Gemini 3.5 Flash (Free Tier)",
+            "gemini-3.1-flash-lite": "Gemini 3.1 Flash-Lite (Free — Lightweight)",
+            "gemini-flash-latest": "Gemini Flash Latest (Free — Auto-Updated Alias)",
+            "gemini-flash-lite-latest": "Gemini Flash-Lite Latest (Free — Auto-Updated Alias)",
         },
     },
     "groq": {
@@ -61,8 +54,9 @@ FREE_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "key_hint": "gsk_...",
         "base_url": "https://api.groq.com/openai/v1/chat/completions",
         "models": {
-            "llama-3.3-70b-versatile": "llama-3.3-70b-versatile (Free — Meta Llama 3.3 70B, Ultra-Fast)",
-            "openai/gpt-oss-120b": "openai/gpt-oss-120b (Free — OpenAI GPT-OSS 120B)",
+            "llama-3.3-70b-versatile": "Meta Llama 3.3 70B Versatile (Free — Ultra-Fast LPU)",
+            "openai/gpt-oss-120b": "OpenAI GPT-OSS 120B (Free Tier)",
+            "llama-3.1-8b-instant": "Meta Llama 3.1 8B Instant (Free — Highest Quota)",
         },
     },
     "openrouter": {
@@ -72,18 +66,77 @@ FREE_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "key_hint": "sk-or-...",
         "base_url": "https://openrouter.ai/api/v1/chat/completions",
         "models": {
-            "meta-llama/llama-3.3-70b-instruct:free": "meta-llama/llama-3.3-70b-instruct:free (Free Llama 3.3 70B)",
-            "qwen/qwen3-235b-a22b:free": "qwen/qwen3-235b-a22b:free (Free Qwen 3 235B)",
+            "meta-llama/llama-3.3-70b-instruct:free": "Meta Llama 3.3 70B Instruct (:free)",
+            "qwen/qwen3-235b-a22b:free": "Qwen 3 235B A22B (:free)",
+            "deepseek/deepseek-chat-v3-0324:free": "DeepSeek V3 Chat (:free)",
         },
     },
 }
 
+# Ordered failover chain across modern free Gemini endpoints when one hits 503 high demand
 GEMINI_FREE_FALLBACK_ORDER: list[str] = [
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-3.8-flash",
+    "gemini-3.5-flash",
     "gemini-flash-latest",
 ]
+
+# Prefixes of retired/outdated Gemini generations that must never appear
+OUTDATED_GEMINI_PREFIXES: tuple[str, ...] = (
+    "gemini-1.0",
+    "gemini-1.5",
+    "gemini-2.0",
+    "gemini-2.5",
+    "gemini-pro",
+)
+
+
+def is_modern_free_gemini_model(model_id: str) -> bool:
+    """
+    Return True ONLY for non-deprecated Gemini 3.x+ Flash / Flash-Lite text models
+    eligible for Google AI Studio's Free Tier.
+    """
+    mid = model_id.strip().lower().removeprefix("models/")
+    if not mid.startswith("gemini-"):
+        return False
+    if mid.startswith(OUTDATED_GEMINI_PREFIXES):
+        return False
+    excluded_tags = (
+        "tts", "embedding", "imagen", "veo", "audio", "live",
+        "aqa", "robotics", "computer-use", "pro", "argon", "ultra",
+    )
+    if any(tag in mid for tag in excluded_tags):
+        return False
+    return "flash" in mid
+
+
+def discover_modern_free_gemini_models(api_key: str) -> dict[str, str]:
+    """
+    Return curated modern Free-Tier Gemini models, enriched with any newly released
+    3.x/4.x free Flash models available on the user's key (excluding all 1.x/2.x).
+    """
+    merged = dict(FREE_PROVIDER_CATALOG["gemini"]["models"])
+    cleaned_key = (api_key or "").strip()
+    if not cleaned_key or "your_" in cleaned_key:
+        return merged
+
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=cleaned_key)
+        for m in client.models.list():
+            raw_name = getattr(m, "name", "") or ""
+            short_id = raw_name.removeprefix("models/")
+            actions = getattr(m, "supported_actions", None)
+            if actions and "generateContent" not in actions:
+                continue
+            if is_modern_free_gemini_model(short_id) and short_id not in merged:
+                merged[short_id] = f"{short_id} (Free Tier — Auto-Detected)"
+    except Exception:
+        pass
+
+    return merged
 
 
 def detect_provider_from_key(api_key: str) -> str | None:
@@ -117,12 +170,12 @@ def _extract_str(content: Any) -> str:
 class ResilientGeminiChatModel(BaseChatModel):
     """
     Wraps `ChatGoogleGenerativeAI` with automatic failover across active Free-Tier
-    Gemini Flash / Flash-Lite models whenever Google returns temporary `503 UNAVAILABLE`
-    (high demand) or `429` rate-limit errors.
+    Gemini 3.x Flash / Flash-Lite models whenever Google returns temporary `503`
+    high-demand or `429` rate-limit errors.
     """
 
     api_key: str
-    primary_model: str = "gemini-3.5-flash-lite"
+    primary_model: str = "gemini-3.8-flash"
     temperature: float = 0.2
     bound_tools: list[Any] = Field(default_factory=list)
 
@@ -153,8 +206,9 @@ class ResilientGeminiChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         last_exc: Exception | None = None
+        candidates = self._candidate_models()
 
-        for idx, model_id in enumerate(self._candidate_models()):
+        for idx, model_id in enumerate(candidates):
             try:
                 client = ChatGoogleGenerativeAI(
                     model=model_id,
@@ -168,11 +222,9 @@ class ResilientGeminiChatModel(BaseChatModel):
             except Exception as exc:
                 last_exc = exc
                 err_str = str(exc).upper()
-                # Fail immediately on invalid API key / auth errors (do not retry bad key)
-                if any(tok in err_str for tok in ("API_KEY_INVALID", "INVALID_ARGUMENT", "PERMISSION_DENIED", "UNAUTHENTICATED")):
+                if any(tok in err_str for tok in ("API_KEY_INVALID", "PERMISSION_DENIED", "UNAUTHENTICATED")):
                     raise
-                # Brief pause before hopping to next less-congested free Gemini model
-                if idx < len(self._candidate_models()) - 1:
+                if idx < len(candidates) - 1:
                     time.sleep(0.4)
                     continue
 
@@ -272,7 +324,7 @@ class OpenAICompatibleFreeChatModel(BaseChatModel):
         }
         if self.provider == "openrouter":
             headers["HTTP-Referer"] = "https://github.com/kimister12/Langgraph-Research-agent-test"
-            headers["X-Title"] = "SuDu AI LangGraph Research Assistant"
+            headers["X-Title"] = "LangGraph Research Assistant"
 
         last_error: Exception | None = None
         for idx, model_id in enumerate(candidates):
