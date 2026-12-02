@@ -101,14 +101,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="SuDu AI LangGraph Research Assistant CLI")
     parser.add_argument("--thread-id", default="cli-default", help="Conversation thread ID for SQLite persistence")
     parser.add_argument("--query", default=None, help="Run a single query and exit")
-    parser.add_argument("--model", default=None, help="Override Gemini model name")
+    parser.add_argument("--provider", default=None, choices=["gemini", "groq", "openrouter"], help="Free-tier LLM provider")
+    parser.add_argument("--model", default=None, help="Override free-tier model ID")
     parser.add_argument("--simulate-error", action="store_true", help="Simulate `web_search` outage to test error recovery")
     args = parser.parse_args()
 
     if args.simulate_error:
         set_simulate_web_error(True)
 
-    cfg = load_config(model_override=args.model)
+    cfg = load_config(provider_override=args.provider, model_override=args.model)
     try:
         graph = build_research_graph(config=cfg)
     except ValueError as exc:

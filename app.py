@@ -2,6 +2,8 @@
 Interactive Streamlit Web Application for the SuDu AI LangGraph Research Agent.
 
 Features:
+- Curated 100% Free-Tier LLM selector (Google Gemini Free Tier with automatic
+  503 failover, Groq Cloud Free Tier, and OpenRouter `:free` models)
 - Real-time LangGraph node streaming (`planner` -> `researcher` <-> `execute_tools` -> `responder`)
 - Durable multi-turn conversation threads backed by SQLite (`SqliteSaver`)
 - Interactive citation cards & execution trace inspector
@@ -11,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+import os
 import uuid
 from typing import Any
 
@@ -19,6 +22,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from src.config import KNOWLEDGE_BASE_DIR, load_config
 from src.graph import build_research_graph, list_saved_threads
+from src.llm_providers import FREE_PROVIDER_CATALOG, detect_provider_from_key
 from src.nodes import extract_text_content
 from src.tools import get_simulate_web_error, set_simulate_web_error
 
@@ -36,7 +40,6 @@ if "thread_id" not in st.session_state:
     st.session_state.thread_id = "session-main"
 
 if "turn_traces" not in st.session_state:
-    # Keyed by (thread_id, message_index) -> dict with trace, plan, errors
     st.session_state.turn_traces = {}
 
 if "pending_prompt" not in st.session_state:
@@ -44,73 +47,60 @@ if "pending_prompt" not in st.session_state:
 
 
 # ==============================================================================
-# Sidebar: Configuration, Thread Persistence & Fault Injection
+# Sidebar: Free-Tier Model Selector, SQLite Threads & Fault Injection
 # ==============================================================================
 
-@st.cache_data(ttl=600, show_spinner=False)
-def get_available_gemini_models(api_key: str) -> list[str]:
-    """
-    Dynamically query Google's Gemini API for chat/tool-capable models available
-    on the user's API key, keeping `gemini-3.8-flash` first as recommended default.
-    """
-    defaults = ["gemini-3.8-flash", "gemini-3.1-pro", "gemini-3.1-flash-lite"]
-    if not api_key or api_key == "your_google_gemini_api_key_here":
-        return defaults
-
-    try:
-        from google import genai
-
-        client = genai.Client(api_key=api_key)
-        excluded_terms = ("tts", "embedding", "imagen", "veo", "audio", "live", "aqa", "robotics")
-        discovered: list[str] = []
-        for m in client.models.list():
-            raw_name = getattr(m, "name", "") or ""
-            short_name = raw_name.removeprefix("models/")
-            if not short_name.startswith("gemini-"):
-                continue
-            if any(term in short_name.lower() for term in excluded_terms):
-                continue
-            actions = getattr(m, "supported_actions", None)
-            if actions and "generateContent" not in actions:
-                continue
-            discovered.append(short_name)
-
-        if discovered:
-            discovered = sorted(set(discovered), reverse=True)
-            if "gemini-3.8-flash" in discovered:
-                discovered.remove("gemini-3.8-flash")
-                return ["gemini-3.8-flash", *discovered]
-            return discovered
-    except Exception:
-        pass
-
-    return defaults
-
-
 base_cfg = load_config()
+provider_keys = list(FREE_PROVIDER_CATALOG.keys())
 
 with st.sidebar:
     st.title("⚙️ Agent Controls")
-    st.caption("LangGraph Stateful Research Workflow")
+    st.caption("100% Free-Tier Models Only (Outdated Models Removed)")
+
+    default_prov_idx = provider_keys.index(base_cfg.provider) if base_cfg.provider in provider_keys else 0
+    selected_provider = st.selectbox(
+        "Free AI Provider",
+        options=provider_keys,
+        index=default_prov_idx,
+        format_func=lambda k: FREE_PROVIDER_CATALOG[k]["label"],
+        help="All listed providers offer free API keys with no credit card required.",
+    )
+
+    prov_meta = FREE_PROVIDER_CATALOG[selected_provider]
+    env_default_key = os.getenv(prov_meta["env_var"], "").strip()
+    if "your_" in env_default_key:
+        env_default_key = ""
+
+    st.caption(f"🔑 Free key link: [{prov_meta['env_var']}]({prov_meta['key_url']})")
 
     api_key_input = st.text_input(
-        "Google Gemini API Key",
-        value=base_cfg.google_api_key if base_cfg.google_api_key != "your_google_gemini_api_key_here" else "",
+        f"{prov_meta['env_var']} ({prov_meta['key_hint']})",
+        value=env_default_key,
         type="password",
-        help="Loaded automatically from `.env` if set, or paste your Google AI Studio key here.",
+        help=f"Loaded from `.env` if set, or paste your free key from {prov_meta['key_url']}.",
     )
 
-    available_models = [*get_available_gemini_models(api_key_input), "Custom model ID..."]
-    selected_option = st.selectbox(
-        "Gemini Model",
-        options=available_models,
+    # Auto-override provider if user pasted a key belonging to another supported free provider
+    inferred_prov = detect_provider_from_key(api_key_input)
+    effective_provider = inferred_prov or selected_provider
+    if inferred_prov and inferred_prov != selected_provider:
+        st.info(
+            f"Detected `{FREE_PROVIDER_CATALOG[inferred_prov]['label']}` key format — "
+            f"routing automatically to `{inferred_prov}`."
+        )
+    effective_meta = FREE_PROVIDER_CATALOG[effective_provider]
+
+    model_ids = list(effective_meta["models"].keys())
+    model_choice = st.selectbox(
+        "Free Model",
+        options=model_ids,
         index=0,
-        help="Auto-discovers Gemini 3.x models enabled on your API key (`gemini-3.8-flash` recommended).",
+        format_func=lambda mid: effective_meta["models"][mid],
+        help=(
+            "Curated active free-tier models. On Gemini, temporary 503 spikes "
+            "automatically fail over across Flash-Lite / Flash endpoints."
+        ),
     )
-    if selected_option == "Custom model ID...":
-        model_choice = st.text_input("Enter Custom Gemini Model ID", value="gemini-3.8-flash").strip()
-    else:
-        model_choice = selected_option
 
     max_iter = st.slider(
         "Max Tool Iterations per Turn",
@@ -162,7 +152,10 @@ with st.sidebar:
 
     st.divider()
     st.subheader("📂 Local Knowledge Base")
-    kb_files = sorted([p.name for p in KNOWLEDGE_BASE_DIR.glob("*.md")] + [p.name for p in KNOWLEDGE_BASE_DIR.glob("*.txt")])
+    kb_files = sorted(
+        [p.name for p in KNOWLEDGE_BASE_DIR.glob("*.md")]
+        + [p.name for p in KNOWLEDGE_BASE_DIR.glob("*.txt")]
+    )
     st.caption(f"{len(kb_files)} indexed document(s) in `knowledge_base/`")
     with st.expander("View / Upload Documents"):
         for fname in kb_files:
@@ -179,6 +172,7 @@ with st.sidebar:
 # ==============================================================================
 
 active_config = load_config(
+    provider_override=effective_provider,
     api_key_override=api_key_input,
     model_override=model_choice,
     max_iterations_override=max_iter,
@@ -186,9 +180,13 @@ active_config = load_config(
 
 
 @st.cache_resource(show_spinner=False)
-def get_cached_graph(api_key: str, model_name: str, db_path_str: str):
+def get_cached_graph(provider: str, api_key: str, model_name: str, db_path_str: str):
     """Compile and cache the LangGraph state machine with SQLite persistence."""
-    cfg = load_config(api_key_override=api_key, model_override=model_name)
+    cfg = load_config(
+        provider_override=provider,
+        api_key_override=api_key,
+        model_override=model_name,
+    )
     return build_research_graph(config=cfg)
 
 
@@ -199,7 +197,8 @@ def get_cached_graph(api_key: str, model_name: str, db_path_str: str):
 st.title("🔬 Research Assistant Agent")
 st.markdown(
     "**LangGraph Multi-Node Architecture:** `Planner` ➔ `Researcher` ⇄ `Resilient Tool Executor` ➔ `Grounded Responder`  \n"
-    f"**Active Thread ID:** `{st.session_state.thread_id}` &nbsp;|&nbsp; "
+    f"**Active Thread:** `{st.session_state.thread_id}` &nbsp;|&nbsp; "
+    f"**Model:** `{active_config.model_name}` &nbsp;|&nbsp; "
     "**Tools:** `web_search` · `retrieve_local_documents` · `arxiv_paper_search`"
 )
 
@@ -247,15 +246,16 @@ with st.expander("🗺️ View LangGraph Architecture & Demo Prompts", expanded=
                 "executive comparison table and suggest 3 practical takeaways."
             )
 
-if not active_config.google_api_key or active_config.google_api_key == "your_google_gemini_api_key_here":
+if not active_config.api_key or "your_" in active_config.api_key:
     st.info(
-        "🔑 **Setup Required:** Enter your Google Gemini API key in the left sidebar (or add `GOOGLE_API_KEY` "
-        "to `.env`) to start chatting with the LangGraph Research Assistant."
+        f"🔑 **Setup Required:** Enter your free **{effective_meta['label']}** key in the left sidebar "
+        f"(get one free at {effective_meta['key_url']}) to start chatting with the Research Assistant."
     )
     st.stop()
 
 graph = get_cached_graph(
-    active_config.google_api_key,
+    active_config.provider,
+    active_config.api_key,
     active_config.model_name,
     str(active_config.checkpoint_db_path),
 )

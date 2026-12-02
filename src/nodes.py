@@ -152,7 +152,14 @@ def make_planner_node(llm: BaseChatModel) -> Callable[[ResearchState], dict[str,
             "'Format those findings as a markdown table', or 'What did I ask earlier?') AND sufficient "
             "sources already exist in thread state.\n"
             "- When `needs_external_research = True`, generate 1 to 3 concise, high-signal `sub_queries` "
-            "and recommend at least 2 complementary tools where appropriate."
+            "and recommend at least 2 complementary tools where appropriate.\n\n"
+            "Return ONLY a valid JSON object with these exact keys (no markdown commentary):\n"
+            "{\n"
+            '  "needs_external_research": true,\n'
+            '  "reasoning": "Brief explanation",\n'
+            '  "sub_queries": ["query 1", "query 2"],\n'
+            '  "recommended_tools": ["retrieve_local_documents", "web_search"]\n'
+            "}"
         )
 
         user_prompt = (
@@ -163,17 +170,24 @@ def make_planner_node(llm: BaseChatModel) -> Callable[[ResearchState], dict[str,
 
         errors: list[str] = []
         try:
-            structured_llm = llm.with_structured_output(ResearchPlanSchema)
-            plan_obj: ResearchPlanSchema = structured_llm.invoke(
+            raw_resp = llm.invoke(
                 [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
             )
+            raw_text = extract_text_content(raw_resp.content).strip()
+            # Extract JSON block cleanly even if wrapped in ```json fences
+            start_idx = raw_text.find("{")
+            end_idx = raw_text.rfind("}")
+            if start_idx == -1 or end_idx == -1 or end_idx <= start_idx:
+                raise ValueError("Planner response did not contain a JSON object.")
+            parsed_json = json.loads(raw_text[start_idx : end_idx + 1])
+            plan_obj = ResearchPlanSchema.model_validate(parsed_json)
             plan_dict = plan_obj.model_dump()
         except Exception as exc:
-            # Graceful fallback plan if structured output encounters an API/schema hiccup
-            errors.append(f"Planner structured-output fallback triggered: {exc}")
+            # Graceful fallback plan if LLM encounters an API/parsing hiccup
+            errors.append(f"Planner JSON fallback triggered: {exc}")
             plan_dict = {
                 "needs_external_research": True,
-                "reasoning": "Defaulted to multi-source research after planner schema fallback.",
+                "reasoning": "Defaulted to multi-source research after planner fallback.",
                 "sub_queries": [current_query],
                 "recommended_tools": ["retrieve_local_documents", "web_search"],
             }

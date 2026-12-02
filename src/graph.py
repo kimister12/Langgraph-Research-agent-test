@@ -7,6 +7,8 @@ Builds and compiles the stateful Research Assistant `StateGraph`, wiring togethe
 - Cyclic multi-step tool loop (`execute_tools` -> `researcher`)
 - Durable SQLite checkpointing (`SqliteSaver`) for multi-turn state persistence
   across both turns and process restarts.
+- Free-tier LLM factory supporting Google Gemini Free Tier (with automatic 503
+  failover), Groq Cloud Free Tier, and OpenRouter `:free` models.
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -25,9 +26,14 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from src.config import AgentConfig, load_config
+from src.llm_providers import (
+    FREE_PROVIDER_CATALOG,
+    OpenAICompatibleFreeChatModel,
+    ResilientGeminiChatModel,
+)
 from src.nodes import (
     execute_tools_node,
-     extract_text_content,
+    extract_text_content,
     make_planner_node,
     make_researcher_node,
     make_responder_node,
@@ -37,19 +43,33 @@ from src.nodes import (
 from src.state import ResearchState
 
 
-def create_gemini_llm(config: AgentConfig) -> ChatGoogleGenerativeAI:
-    """Instantiate Google Gemini chat model with validated configuration."""
-    if not config.google_api_key or config.google_api_key == "your_google_gemini_api_key_here":
+def create_free_llm(config: AgentConfig) -> BaseChatModel:
+    """Instantiate the configured Free-Tier chat model with automatic failover."""
+    provider = config.provider if config.provider in FREE_PROVIDER_CATALOG else "gemini"
+    meta = FREE_PROVIDER_CATALOG[provider]
+
+    if not config.api_key or "your_" in config.api_key:
         raise ValueError(
-            "Missing `GOOGLE_API_KEY`. Please set your Google Gemini API key in `.env` "
-            "or enter it in the Streamlit sidebar (get a free key at https://aistudio.google.com/app/apikey)."
+            f"Missing API key for {meta['label']}. Set `{meta['env_var']}` in `.env` "
+            f"or paste your free key ({meta['key_url']}) in the Streamlit sidebar."
         )
 
-    return ChatGoogleGenerativeAI(
-        model=config.model_name,
-        google_api_key=config.google_api_key,
+    if provider == "gemini":
+        return ResilientGeminiChatModel(
+            api_key=config.api_key,
+            primary_model=config.model_name,
+            temperature=config.temperature,
+        )
+
+    all_models = list(meta["models"].keys())
+    fallbacks = [m for m in all_models if m != config.model_name]
+    return OpenAICompatibleFreeChatModel(
+        provider=provider,
+        api_key=config.api_key,
+        base_url=meta["base_url"],
+        primary_model=config.model_name,
+        fallback_models=fallbacks,
         temperature=config.temperature,
-        max_retries=2,
     )
 
 
@@ -96,7 +116,7 @@ def build_research_graph(
         responder -> END
     """
     resolved_config = config or load_config()
-    active_llm = llm or create_gemini_llm(resolved_config)
+    active_llm = llm or create_free_llm(resolved_config)
 
     if checkpointer is not None:
         active_checkpointer = checkpointer

@@ -86,18 +86,23 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 3. Configure Environment Variables
-Copy `.env.example` to `.env` and add your free Google Gemini API key (available at [Google AI Studio](https://aistudio.google.com/app/apikey)):
+### 3. Configure a Free-Tier API Key
+Copy `.env.example` to `.env` and add a free key from **any** of the 3 built-in 100% Free-Tier providers (no credit card required):
+- **Google Gemini Free Tier:** [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey) (`gemini-3.5-flash-lite`, `gemini-3.8-flash`)
+- **Groq Cloud Free Tier:** [console.groq.com/keys](https://console.groq.com/keys) (`llama-3.3-70b-versatile`, `openai/gpt-oss-120b`)
+- **OpenRouter `:free` Tier:** [openrouter.ai/keys](https://openrouter.ai/keys) (`meta-llama/llama-3.3-70b-instruct:free`, `qwen/qwen3-235b-a22b:free`)
+
 ```bash
 cp .env.example .env
 ```
 Edit `.env`:
 ```env
+LLM_PROVIDER=gemini
 GOOGLE_API_KEY=your_actual_gemini_api_key
-GEMINI_MODEL=gemini-3.8-flash
+LLM_MODEL=gemini-3.5-flash-lite
 MAX_RESEARCH_ITERATIONS=3
 ```
-*(Alternatively, you can paste your API key directly into the Streamlit Web UI sidebar at runtime.)*
+*(Alternatively, select your provider and paste your API key directly into the Streamlit Web UI sidebar at runtime.)*
 
 ---
 

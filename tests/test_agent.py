@@ -76,6 +76,25 @@ class DeterministicResearchMockLLM(BaseChatModel):
     ) -> ChatResult:
         sys_text = messages[0].content if messages and isinstance(messages[0], SystemMessage) else ""
 
+        # Case 0: Planner JSON generation (no tools bound, Strategic Research Planner prompt)
+        if not self.bound_tools and "Strategic Research Planner" in sys_text:
+            user_text = messages[-1].content.lower() if messages else ""
+            if "summarize our previous findings" in user_text:
+                plan = {
+                    "needs_external_research": False,
+                    "reasoning": "Follow-up summary can be answered directly from persisted thread memory.",
+                    "sub_queries": [],
+                    "recommended_tools": [],
+                }
+            else:
+                plan = {
+                    "needs_external_research": True,
+                    "reasoning": "Topic requires multi-source evidence from local knowledge base and web.",
+                    "sub_queries": ["Malaysia enterprise AI NAIO PDPA", "Agentic AI LangGraph architectures"],
+                    "recommended_tools": ["retrieve_local_documents", "web_search"],
+                }
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=json.dumps(plan)))])
+
         # Case 1: Researcher node invocation (tools are bound)
         if self.bound_tools:
             tool_msgs = [m for m in messages if isinstance(m, ToolMessage)]
@@ -267,3 +286,18 @@ def test_empty_input_handled_gracefully():
     visited = [step["node"] for step in result["execution_trace"]]
     assert visited == ["planner", "responder"]
     assert "Please enter a research topic" in result["answer"]
+
+
+def test_curated_free_models_have_no_outdated_models():
+    """Verify outdated Gemini 1.x / 2.x models are purged and key detection works."""
+    from src.llm_providers import FREE_PROVIDER_CATALOG, detect_provider_from_key
+
+    gemini_models = list(FREE_PROVIDER_CATALOG["gemini"]["models"].keys())
+    for mid in gemini_models:
+        assert not mid.startswith(("gemini-1.", "gemini-2.")), f"Outdated model found: {mid}"
+
+    assert "groq" in FREE_PROVIDER_CATALOG
+    assert "openrouter" in FREE_PROVIDER_CATALOG
+    assert detect_provider_from_key("AIzaSyDummyTestKey") == "gemini"
+    assert detect_provider_from_key("gsk_DummyTestKey") == "groq"
+    assert detect_provider_from_key("sk-or-v1-DummyTestKey") == "openrouter"
