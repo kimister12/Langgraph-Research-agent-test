@@ -19,7 +19,7 @@ from src.llm_providers import (
 )
 
 # Schema stamp used by Streamlit Cloud hot-reload guard to refresh `sys.modules`
-__CONFIG_SCHEMA_VERSION__ = 3
+__CONFIG_SCHEMA_VERSION__ = 4
 
 # Resolve project root regardless of current working directory
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -40,7 +40,7 @@ class AgentConfig:
 
     provider: str = "gemini"
     api_key: str = ""
-    model_name: str = "gemini-3.8-flash"
+    model_name: str = "gemini-4-hydrogen"
     temperature: float = 0.2
     max_iterations: int = 3
     checkpoint_db_path: Path = DATA_DIR / "checkpoints.sqlite"

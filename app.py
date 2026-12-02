@@ -26,7 +26,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 # ==============================================================================
 import src.config as _cfg_mod
 
-if getattr(_cfg_mod, "__CONFIG_SCHEMA_VERSION__", 0) != 3:
+if getattr(_cfg_mod, "__CONFIG_SCHEMA_VERSION__", 0) != 4:
     for _mod_name in (
         "src.llm_providers",
         "src.config",

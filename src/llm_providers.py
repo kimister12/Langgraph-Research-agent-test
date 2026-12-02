@@ -38,8 +38,10 @@ FREE_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "key_url": "https://aistudio.google.com/app/apikey",
         "key_hint": "AIza...",
         "models": {
-            "gemini-3.8-flash": "Gemini 3.8 Flash (Free — Latest Agentic Flash)",
-            "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (Free — Fastest & Highest Quota)",
+            "gemini-4-hydrogen": "Gemini 4 Hydrogen (Free — Fast Agentic Workhorse, 1M Context)",
+            "gemini-4-neon": "Gemini 4 Neon (Free — Deep Reasoning & Agent Loops, 1M Context)",
+            "gemini-3.8-flash": "Gemini 3.8 Flash (Free — Latest 3.x Agentic Flash)",
+            "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (Free — Highest Quota / Low Latency)",
             "gemini-3.7-flash": "Gemini 3.7 Flash (Free Tier)",
             "gemini-3.5-flash": "Gemini 3.5 Flash (Free Tier)",
             "gemini-3.1-flash-lite": "Gemini 3.1 Flash-Lite (Free — Lightweight)",
@@ -75,6 +77,7 @@ FREE_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
 
 # Ordered failover chain across modern free Gemini endpoints when one hits 503 high demand
 GEMINI_FREE_FALLBACK_ORDER: list[str] = [
+    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-3.8-flash",
@@ -94,8 +97,8 @@ OUTDATED_GEMINI_PREFIXES: tuple[str, ...] = (
 
 def is_modern_free_gemini_model(model_id: str) -> bool:
     """
-    Return True ONLY for non-deprecated Gemini 3.x+ Flash / Flash-Lite text models
-    eligible for Google AI Studio's Free Tier.
+    Return True ONLY for non-deprecated Gemini 4 (Hydrogen / Neon) and Gemini 3.x+
+    Flash / Flash-Lite text models eligible for Google AI Studio's Free Tier.
     """
     mid = model_id.strip().lower().removeprefix("models/")
     if not mid.startswith("gemini-"):
@@ -104,11 +107,11 @@ def is_modern_free_gemini_model(model_id: str) -> bool:
         return False
     excluded_tags = (
         "tts", "embedding", "imagen", "veo", "audio", "live",
-        "aqa", "robotics", "computer-use", "pro", "argon", "ultra",
+        "aqa", "robotics", "computer-use", "pro", "argon", "carbon", "ultra",
     )
     if any(tag in mid for tag in excluded_tags):
         return False
-    return "flash" in mid
+    return any(tok in mid for tok in ("hydrogen", "neon", "flash"))
 
 
 def discover_modern_free_gemini_models(api_key: str) -> dict[str, str]:
@@ -193,6 +196,9 @@ class ResilientGeminiChatModel(BaseChatModel):
 
     def _candidate_models(self) -> list[str]:
         ordered = [self.primary_model]
+        # If an elemental model (e.g. gemini-4-hydrogen / gemini-4-neon) is served under `-preview`, try it next
+        if not self.primary_model.endswith(("-preview", "-latest")):
+            ordered.append(f"{self.primary_model}-preview")
         for fallback in GEMINI_FREE_FALLBACK_ORDER:
             if fallback not in ordered:
                 ordered.append(fallback)

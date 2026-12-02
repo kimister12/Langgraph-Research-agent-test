@@ -289,10 +289,19 @@ def test_empty_input_handled_gracefully():
 
 
 def test_curated_free_models_have_no_outdated_models():
-    """Verify outdated Gemini 1.x / 2.x models are purged and key detection works."""
-    from src.llm_providers import FREE_PROVIDER_CATALOG, detect_provider_from_key
+    """Verify Gemini 4 Hydrogen/Neon are present, 1.x/2.x are purged, and key detection works."""
+    from src.llm_providers import (
+        FREE_PROVIDER_CATALOG,
+        detect_provider_from_key,
+        is_modern_free_gemini_model,
+    )
 
     gemini_models = list(FREE_PROVIDER_CATALOG["gemini"]["models"].keys())
+    assert "gemini-4-hydrogen" in gemini_models
+    assert "gemini-4-neon" in gemini_models
+    assert is_modern_free_gemini_model("gemini-4-hydrogen")
+    assert is_modern_free_gemini_model("gemini-4-neon")
+    assert not is_modern_free_gemini_model("gemini-2.5-flash")
     for mid in gemini_models:
         assert not mid.startswith(("gemini-1.", "gemini-2.")), f"Outdated model found: {mid}"
 
