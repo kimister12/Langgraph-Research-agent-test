@@ -325,6 +325,69 @@ def retrieve_local_documents(query: str, top_k: int = 3) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def _openalex_academic_fallback(query: str, max_results: int = 3) -> list[dict[str, Any]]:
+    """
+    Query OpenAlex's public scholarly API (`api.openalex.org`) as a zero-key
+    academic fallback when `export.arxiv.org` rate-limits or returns HTTP 403.
+    """
+    resp = requests.get(
+        "https://api.openalex.org/works",
+        params={"search": query, "per-page": max_results},
+        headers={"User-Agent": "LangGraphResearchAssistant/1.0"},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    works = resp.json().get("results", [])
+
+    results: list[dict[str, Any]] = []
+    for w in works:
+        title = (w.get("display_name") or w.get("title") or "Untitled Academic Paper").strip()
+        pub_year = str(w.get("publication_year") or "")
+        url = (
+            w.get("primary_location", {}).get("landing_page_url")
+            or w.get("doi")
+            or w.get("id")
+            or ""
+        ).strip()
+        authorships = w.get("authorships") or []
+        authors = [
+            a.get("author", {}).get("display_name", "")
+            for a in authorships[:3]
+            if a.get("author", {}).get("display_name")
+        ]
+        author_str = ", ".join(authors)
+        if len(authorships) > 3:
+            author_str += " et al."
+
+        # Reconstruct abstract from OpenAlex inverted index if available
+        inv_abs = w.get("abstract_inverted_index") or {}
+        abstract_text = ""
+        if isinstance(inv_abs, dict) and inv_abs:
+            pos_to_word: dict[int, str] = {}
+            for word, positions in inv_abs.items():
+                for pos in positions:
+                    pos_to_word[pos] = word
+            ordered_words = [pos_to_word[k] for k in sorted(pos_to_word.keys())]
+            abstract_text = " ".join(ordered_words)
+            if len(abstract_text) > 500:
+                abstract_text = abstract_text[:497] + "..."
+
+        snippet = f"Authors: {author_str or 'Academic Authors'}."
+        if abstract_text:
+            snippet += f" Abstract: {abstract_text}"
+
+        results.append(
+            {
+                "title": f"{title} ({pub_year})" if pub_year else title,
+                "url": url,
+                "authors": author_str,
+                "snippet": snippet,
+                "source_type": "Academic Paper (OpenAlex/ArXiv)",
+            }
+        )
+    return results
+
+
 @tool
 def arxiv_paper_search(query: str, max_results: int = 3) -> str:
     """
@@ -341,7 +404,7 @@ def arxiv_paper_search(query: str, max_results: int = 3) -> str:
         raise ValueError("ArXiv query cannot be empty.")
 
     max_results = max(1, min(5, int(max_results)))
-    endpoint = "http://export.arxiv.org/api/query"
+    endpoint = "https://export.arxiv.org/api/query"
     params = {
         "search_query": f"all:{cleaned_query}",
         "start": 0,
@@ -350,54 +413,60 @@ def arxiv_paper_search(query: str, max_results: int = 3) -> str:
         "sortOrder": "descending",
     }
 
+    results: list[dict[str, Any]] = []
+    arxiv_err: Exception | None = None
+
     try:
         response = requests.get(
             endpoint,
             params=params,
-            headers={"User-Agent": "SuDuAIResearchAssistant/1.0"},
+            headers={"User-Agent": "LangGraphResearchAssistant/1.0"},
             timeout=10,
         )
         response.raise_for_status()
-    except requests.RequestException as exc:
-        raise ToolExecutionError(f"ArXiv API request failed: {exc}") from exc
-
-    try:
         root = ET.fromstring(response.text)
-    except ET.ParseError as exc:
-        raise ToolExecutionError(f"Malformed XML response from ArXiv API: {exc}") from exc
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
 
-    ns = {"atom": "http://www.w3.org/2005/Atom"}
-    results: list[dict[str, Any]] = []
+        for entry in root.findall("atom:entry", ns):
+            raw_title = entry.findtext("atom:title", default="Untitled Paper", namespaces=ns)
+            title = re.sub(r"\s+", " ", raw_title).strip()
 
-    for entry in root.findall("atom:entry", ns):
-        raw_title = entry.findtext("atom:title", default="Untitled Paper", namespaces=ns)
-        title = re.sub(r"\s+", " ", raw_title).strip()
+            raw_summary = entry.findtext("atom:summary", default="", namespaces=ns)
+            summary = re.sub(r"\s+", " ", raw_summary).strip()
+            if len(summary) > 550:
+                summary = summary[:547] + "..."
 
-        raw_summary = entry.findtext("atom:summary", default="", namespaces=ns)
-        summary = re.sub(r"\s+", " ", raw_summary).strip()
-        if len(summary) > 550:
-            summary = summary[:547] + "..."
+            published = entry.findtext("atom:published", default="", namespaces=ns)[:10]
+            paper_url = entry.findtext("atom:id", default="", namespaces=ns).strip()
 
-        published = entry.findtext("atom:published", default="", namespaces=ns)[:10]
-        paper_url = entry.findtext("atom:id", default="", namespaces=ns).strip()
+            authors = [
+                author.findtext("atom:name", default="", namespaces=ns).strip()
+                for author in entry.findall("atom:author", ns)
+            ]
+            author_str = ", ".join(a for a in authors[:3] if a)
+            if len(authors) > 3:
+                author_str += " et al."
 
-        authors = [
-            author.findtext("atom:name", default="", namespaces=ns).strip()
-            for author in entry.findall("atom:author", ns)
-        ]
-        author_str = ", ".join(a for a in authors[:3] if a)
-        if len(authors) > 3:
-            author_str += " et al."
+            results.append(
+                {
+                    "title": f"{title} ({published})" if published else title,
+                    "url": paper_url,
+                    "authors": author_str,
+                    "snippet": f"Authors: {author_str}. Abstract: {summary}",
+                    "source_type": "ArXiv Academic Paper",
+                }
+            )
+    except Exception as exc:
+        arxiv_err = exc
 
-        results.append(
-            {
-                "title": f"{title} ({published})" if published else title,
-                "url": paper_url,
-                "authors": author_str,
-                "snippet": f"Authors: {author_str}. Abstract: {summary}",
-                "source_type": "ArXiv Academic Paper",
-            }
-        )
+    # Seamless fallback to OpenAlex scholarly index if ArXiv returns 403/timeout
+    if not results:
+        try:
+            results = _openalex_academic_fallback(cleaned_query, max_results=max_results)
+        except Exception as fallback_exc:
+            raise ToolExecutionError(
+                f"Academic paper search failed (ArXiv: {arxiv_err}; OpenAlex: {fallback_exc})"
+            ) from fallback_exc
 
     payload = {
         "tool": "arxiv_paper_search",
