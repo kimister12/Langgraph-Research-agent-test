@@ -1,6 +1,5 @@
 # Technical Write-Up: LangGraph Research Assistant Agent
 
-**Candidate:** Kimi (`github.com/kimister12`)  
 **Assessment:** SuDu AI Internship Pre-Task — Building a Research Assistant Agent using LangGraph  
 
 ---
