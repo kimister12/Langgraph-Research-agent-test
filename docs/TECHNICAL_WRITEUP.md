@@ -1,7 +1,4 @@
-# Technical Write-Up: LangGraph Research Assistant Agent
-
-**Assessment:** SuDu AI Internship Pre-Task — Building a Research Assistant Agent using LangGraph  
-
+# LangGraph Research Assistant Agent
 ---
 
 ## 1. System Architecture
