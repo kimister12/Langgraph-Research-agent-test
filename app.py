@@ -236,60 +236,11 @@ def get_cached_graph_v3(provider: str, api_key: str, model_name: str, db_path_st
 
 
 # ==============================================================================
-# Main Header & Quick Demo Scenarios
+# Main Header
 # ==============================================================================
 
 st.title("🔬 Research Assistant Agent")
-st.markdown(
-    "**LangGraph Multi-Node Architecture:** `Planner` ➔ `Researcher` ⇄ `Resilient Tool Executor` ➔ `Grounded Responder`  \n"
-    f"**Active Thread:** `{st.session_state.thread_id}` &nbsp;|&nbsp; "
-    f"**Model:** `{active_config.model_name}` &nbsp;|&nbsp; "
-    "**Tools:** `web_search` · `retrieve_local_documents` · `arxiv_paper_search`"
-)
-
-with st.expander("🗺️ View LangGraph Architecture & Demo Prompts", expanded=False):
-    col_diag, col_prompts = st.columns([1.2, 1])
-    with col_diag:
-        st.markdown(
-            """
-            ```mermaid
-            flowchart LR
-                START((START)) --> P[Planner Node]
-                P -- "needs_external_research = True" --> R[Researcher Node]
-                P -- "Follow-up from Memory" --> S[Responder Node]
-                R -- "tool_calls & iter < max" --> T[Resilient Tool Executor]
-                T -- "ToolMessages + Sources" --> R
-                R -- "Evidence Complete" --> S
-                S --> END((END))
-            ```
-            """
-        )
-    with col_prompts:
-        st.markdown("**One-Click Assessment Demo Queries:**")
-        if st.button(
-            "1️⃣ Multi-Tool Research: LangGraph vs Linear Chains + ReAct Papers",
-            use_container_width=True,
-        ):
-            st.session_state.pending_prompt = (
-                "Compare LangGraph cyclic state graphs against linear LLM chains, "
-                "and cite academic ArXiv papers on ReAct language agents."
-            )
-        if st.button(
-            "2️⃣ Regional Brief: Malaysia Enterprise AI, NAIO & PDPA Trends",
-            use_container_width=True,
-        ):
-            st.session_state.pending_prompt = (
-                "What are the major enterprise AI adoption trends and national governance "
-                "initiatives (such as NAIO and PDPA compliance) in Malaysia?"
-            )
-        if st.button(
-            "3️⃣ Multi-Turn Memory Test: Executive Summary Table of Previous Turn",
-            use_container_width=True,
-        ):
-            st.session_state.pending_prompt = (
-                "Based on our conversation so far, summarize the key findings into a concise "
-                "executive comparison table and suggest 3 practical takeaways."
-            )
+st.caption("Ask any research topic—grounded with web search, academic papers, and internal documents.")
 
 effective_api_key = getattr(active_config, "api_key", "")
 if not effective_api_key or "your_" in effective_api_key:
@@ -312,6 +263,27 @@ snapshot = graph.get_state(thread_config)
 persisted_values: dict[str, Any] = snapshot.values if snapshot and snapshot.values else {}
 persisted_messages = persisted_values.get("messages", [])
 persisted_sources = persisted_values.get("sources", [])
+
+if not persisted_messages:
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        if st.button("Compare LangGraph vs. Linear Chains", use_container_width=True):
+            st.session_state.pending_prompt = (
+                "Compare LangGraph cyclic state graphs against linear LLM chains, "
+                "and cite academic papers on ReAct language agents."
+            )
+    with c2:
+        if st.button("Malaysia Enterprise AI & NAIO Brief", use_container_width=True):
+            st.session_state.pending_prompt = (
+                "What are the major enterprise AI adoption trends and national governance "
+                "initiatives (such as NAIO and PDPA compliance) in Malaysia?"
+            )
+    with c3:
+        if st.button("RAG & Hallucination Mitigation", use_container_width=True):
+            st.session_state.pending_prompt = (
+                "Explain hybrid retrieval and citation grounding strategies for reducing "
+                "hallucinations in enterprise RAG systems."
+            )
 
 # ==============================================================================
 # Render Persisted Conversation History
