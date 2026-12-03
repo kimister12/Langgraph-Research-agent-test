@@ -72,7 +72,7 @@ pip install -r requirements.txt
 
 ### 3. Configure a Free-Tier API Key
 Copy `.env.example` to `.env` and add a free key from **any** of the 3 built-in 100% Free-Tier providers (no credit card required):
-- **Google Gemini Free Tier:** [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey) (`gemini-3.5-flash-lite`, `gemini-3.8-flash`)
+- **Google Gemini Free Tier:** [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey)
 - **Groq Cloud Free Tier:** [console.groq.com/keys](https://console.groq.com/keys) (`llama-3.3-70b-versatile`, `openai/gpt-oss-120b`)
 - **OpenRouter `:free` Tier:** [openrouter.ai/keys](https://openrouter.ai/keys) (`meta-llama/llama-3.3-70b-instruct:free`, `qwen/qwen3-235b-a22b:free`)
 
