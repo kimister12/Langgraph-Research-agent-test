@@ -19,7 +19,7 @@ from src.llm_providers import (
 )
 
 # Schema stamp used by Streamlit Cloud hot-reload guard to refresh `sys.modules`
-__CONFIG_SCHEMA_VERSION__ = 4
+__CONFIG_SCHEMA_VERSION__ = 5
 
 # Resolve project root regardless of current working directory
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent

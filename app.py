@@ -26,7 +26,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 # ==============================================================================
 import src.config as _cfg_mod
 
-if getattr(_cfg_mod, "__CONFIG_SCHEMA_VERSION__", 0) != 4:
+if getattr(_cfg_mod, "__CONFIG_SCHEMA_VERSION__", 0) != 5:
     for _mod_name in (
         "src.llm_providers",
         "src.config",
@@ -60,6 +60,9 @@ st.set_page_config(
 
 if "thread_id" not in st.session_state:
     st.session_state.thread_id = "session-main"
+
+if "known_threads" not in st.session_state:
+    st.session_state.known_threads = ["session-main"]
 
 if "turn_traces" not in st.session_state:
     st.session_state.turn_traces = {}
@@ -146,28 +149,37 @@ with st.sidebar:
     st.divider()
     st.subheader("💾 Persistent Threads (SQLite)")
 
-    saved_threads = list_saved_threads(base_cfg.checkpoint_db_path)
-    if st.session_state.thread_id not in saved_threads:
-        saved_threads = [st.session_state.thread_id, *saved_threads]
+    db_threads = list_saved_threads(base_cfg.checkpoint_db_path)
+    db_threads_set = set(db_threads)
 
-    selected_thread = st.selectbox(
-        "Active Conversation Thread",
-        options=saved_threads,
-        index=saved_threads.index(st.session_state.thread_id),
-        help="Switch between SQLite-persisted threads to verify multi-turn state retention.",
-    )
-    if selected_thread != st.session_state.thread_id:
-        st.session_state.thread_id = selected_thread
-        st.rerun()
+    # Merge SQLite-persisted threads + all threads created in this browser session
+    for tid in [st.session_state.thread_id, *db_threads]:
+        if tid and tid not in st.session_state.known_threads:
+            st.session_state.known_threads.append(tid)
+
+    all_threads: list[str] = list(st.session_state.known_threads)
 
     col_new, col_custom = st.columns(2)
     with col_new:
         if st.button("➕ New Thread", use_container_width=True):
-            st.session_state.thread_id = f"session-{uuid.uuid4().hex[:6]}"
+            new_tid = f"session-{uuid.uuid4().hex[:6]}"
+            st.session_state.known_threads.insert(0, new_tid)
+            st.session_state.thread_id = new_tid
             st.rerun()
     with col_custom:
         if st.button("🔄 Refresh DB", use_container_width=True):
             st.rerun()
+
+    selected_thread = st.selectbox(
+        "Active Conversation Thread",
+        options=all_threads,
+        index=all_threads.index(st.session_state.thread_id),
+        format_func=lambda tid: f"💬 {tid} (Saved)" if tid in db_threads_set else f"🆕 {tid}",
+        help="Switch freely between new and SQLite-persisted conversation threads.",
+    )
+    if selected_thread != st.session_state.thread_id:
+        st.session_state.thread_id = selected_thread
+        st.rerun()
 
     st.divider()
     st.subheader("🛡️ Resilience & Error Demo")

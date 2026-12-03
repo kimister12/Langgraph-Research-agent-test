@@ -76,11 +76,14 @@ def create_free_llm(config: AgentConfig) -> BaseChatModel:
 def create_sqlite_checkpointer(db_path: Path) -> SqliteSaver:
     """
     Create a thread-safe SQLite checkpointer for durable multi-turn persistence.
-    `check_same_thread=False` allows safe reuse across Streamlit reruns.
+    `check_same_thread=False` and `isolation_level=None` ensure immediate visibility
+    of saved checkpoints across Streamlit reruns and thread switches.
     """
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
-    return SqliteSaver(conn)
+    conn = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
+    saver = SqliteSaver(conn)
+    saver.setup()
+    return saver
 
 
 def list_saved_threads(db_path: Path) -> list[str]:
@@ -88,13 +91,12 @@ def list_saved_threads(db_path: Path) -> list[str]:
     if not db_path.exists():
         return []
     try:
-        conn = sqlite3.connect(str(db_path))
-        cursor = conn.execute(
-            "SELECT DISTINCT thread_id FROM checkpoints ORDER BY rowid DESC"
-        )
-        threads = [row[0] for row in cursor.fetchall() if row and row[0]]
-        conn.close()
-        return threads
+        with sqlite3.connect(str(db_path), timeout=5) as conn:
+            cursor = conn.execute(
+                "SELECT thread_id FROM checkpoints "
+                "GROUP BY thread_id ORDER BY MAX(rowid) DESC"
+            )
+            return [str(row[0]) for row in cursor.fetchall() if row and row[0]]
     except sqlite3.Error:
         return []
 
