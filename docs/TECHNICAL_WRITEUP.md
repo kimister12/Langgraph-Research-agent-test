@@ -1,5 +1,4 @@
 # LangGraph Research Assistant Agent
----
 
 ## 1. System Architecture
 
