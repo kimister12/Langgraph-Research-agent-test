@@ -1,13 +1,5 @@
 """
-Interactive Streamlit Web Application for the LangGraph Research Assistant Agent.
-
-Features:
-- All modern Free-Tier Google Gemini 3.x models (outdated 1.x/2.x removed) +
-  additional 100% Free-Tier models via Groq Cloud & OpenRouter (`:free`)
-- Hot-reload module guard so Streamlit Cloud deployments never hit stale `sys.modules`
-- Real-time LangGraph node streaming (`planner` -> `researcher` <-> `execute_tools` -> `responder`)
-- Durable multi-turn conversation threads backed by SQLite (`SqliteSaver`)
-- One-click Fault Injection toggle to demonstrate graceful error handling live
+Streamlit web interface for the LangGraph Research Assistant.
 """
 
 from __future__ import annotations
@@ -21,13 +13,11 @@ from typing import Any
 import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage
 
-# ==============================================================================
-# Streamlit Cloud Hot-Reload Guard: Refresh `sys.modules` when `src/*` updates
-# ==============================================================================
+# Reload src modules if Streamlit Cloud kept older copies cached in memory
 import src.config as _cfg_mod
 
-if getattr(_cfg_mod, "__CONFIG_SCHEMA_VERSION__", 0) != 5:
-    for _mod_name in (
+if getattr(_cfg_mod, "__CONFIG_SCHEMA_VERSION__", 0) != 6:
+    for _mod in (
         "src.llm_providers",
         "src.config",
         "src.state",
@@ -35,8 +25,8 @@ if getattr(_cfg_mod, "__CONFIG_SCHEMA_VERSION__", 0) != 5:
         "src.nodes",
         "src.graph",
     ):
-        if _mod_name in sys.modules:
-            importlib.reload(sys.modules[_mod_name])
+        if _mod in sys.modules:
+            importlib.reload(sys.modules[_mod])
 
 from src.config import KNOWLEDGE_BASE_DIR, load_config
 from src.graph import build_research_graph, list_saved_threads
@@ -54,10 +44,7 @@ st.set_page_config(
     layout="wide",
 )
 
-# ==============================================================================
-# Session State Initialization
-# ==============================================================================
-
+# Session state defaults
 if "thread_id" not in st.session_state:
     st.session_state.thread_id = "session-main"
 
@@ -72,70 +59,61 @@ if "pending_prompt" not in st.session_state:
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def get_cached_gemini_free_models(api_key: str) -> dict[str, str]:
-    """Return modern non-deprecated Free-Tier Gemini 3.x+ models."""
+def get_gemini_models(api_key: str) -> dict[str, str]:
+    """Get available free-tier Gemini models for the sidebar dropdown."""
     return discover_modern_free_gemini_models(api_key)
 
 
-# ==============================================================================
-# Sidebar: Free-Tier Model Selector, SQLite Threads & Fault Injection
-# ==============================================================================
+# --- Sidebar Controls ---
 
 base_cfg = load_config()
-provider_keys = list(FREE_PROVIDER_CATALOG.keys())
-current_prov = getattr(base_cfg, "provider", "gemini")
+providers = list(FREE_PROVIDER_CATALOG.keys())
+saved_provider = getattr(base_cfg, "provider", "gemini")
 
 with st.sidebar:
-    st.title("⚙️ Agent Controls")
-    st.caption("Modern Free-Tier Models (Outdated 1.x/2.x Removed)")
+    st.title("⚙️ Settings")
 
-    default_prov_idx = provider_keys.index(current_prov) if current_prov in provider_keys else 0
-    selected_provider = st.selectbox(
+    default_idx = providers.index(saved_provider) if saved_provider in providers else 0
+    picked_provider = st.selectbox(
         "Free AI Provider",
-        options=provider_keys,
-        index=default_prov_idx,
+        options=providers,
+        index=default_idx,
         format_func=lambda k: FREE_PROVIDER_CATALOG[k]["label"],
-        help="Google Gemini 3.x Free Tier is default; Groq & OpenRouter free tiers are also built in.",
+        help="Pick any free provider (no credit card required).",
     )
 
-    prov_meta = FREE_PROVIDER_CATALOG[selected_provider]
-    env_default_key = os.getenv(prov_meta["env_var"], "").strip()
-    if "your_" in env_default_key:
-        env_default_key = ""
+    prov_info = FREE_PROVIDER_CATALOG[picked_provider]
+    env_key = os.getenv(prov_info["env_var"], "").strip()
+    if "your_" in env_key:
+        env_key = ""
 
-    st.caption(f"🔑 Get free key: [{prov_meta['env_var']}]({prov_meta['key_url']})")
+    st.caption(f"🔑 Free key: [{prov_info['env_var']}]({prov_info['key_url']})")
 
     api_key_input = st.text_input(
-        f"{prov_meta['env_var']} ({prov_meta['key_hint']})",
-        value=env_default_key,
+        f"{prov_info['env_var']} ({prov_info['key_hint']})",
+        value=env_key,
         type="password",
-        help=f"Loaded from `.env` if set, or paste your free key from {prov_meta['key_url']}.",
+        help="Loaded from .env / Secrets if set, or paste your key here.",
     )
 
-    inferred_prov = detect_provider_from_key(api_key_input)
-    effective_provider = inferred_prov or selected_provider
-    if inferred_prov and inferred_prov != selected_provider:
-        st.info(
-            f"Detected `{FREE_PROVIDER_CATALOG[inferred_prov]['label']}` key — "
-            f"switched provider automatically."
-        )
-    effective_meta = FREE_PROVIDER_CATALOG[effective_provider]
+    # Auto-switch provider if the pasted key belongs to Groq or OpenRouter
+    detected = detect_provider_from_key(api_key_input)
+    active_provider = detected or picked_provider
+    if detected and detected != picked_provider:
+        st.info(f"Detected `{FREE_PROVIDER_CATALOG[detected]['label']}` key — switched automatically.")
+    active_info = FREE_PROVIDER_CATALOG[active_provider]
 
-    if effective_provider == "gemini":
-        models_map = get_cached_gemini_free_models(api_key_input)
-    else:
-        models_map = effective_meta["models"]
-
-    model_ids = list(models_map.keys())
+    models_map = (
+        get_gemini_models(api_key_input)
+        if active_provider == "gemini"
+        else active_info["models"]
+    )
     model_choice = st.selectbox(
-        "Free Model",
-        options=model_ids,
+        "Model",
+        options=list(models_map.keys()),
         index=0,
         format_func=lambda mid: models_map.get(mid, mid),
-        help=(
-            "Shows all active modern Free-Tier Gemini 3.x models (plus automatic "
-            "failover to Flash-Lite if Google has a temporary 503 spike)."
-        ),
+        help="Free-tier models. Gemini automatically falls back to another free model if one is busy.",
     )
 
     max_iter = st.slider(
@@ -143,57 +121,54 @@ with st.sidebar:
         min_value=1,
         max_value=5,
         value=getattr(base_cfg, "max_iterations", 3),
-        help="Upper bound on `researcher <-> execute_tools` cycles to prevent runaway loops.",
+        help="Maximum number of search rounds allowed per question.",
     )
 
     st.divider()
-    st.subheader("💾 Persistent Threads (SQLite)")
+    st.subheader("💾 Saved Chats (SQLite)")
 
     db_threads = list_saved_threads(base_cfg.checkpoint_db_path)
-    db_threads_set = set(db_threads)
+    db_set = set(db_threads)
 
-    # Merge SQLite-persisted threads + all threads created in this browser session
+    # Keep both SQLite-saved threads and newly created threads in the list
     for tid in [st.session_state.thread_id, *db_threads]:
         if tid and tid not in st.session_state.known_threads:
             st.session_state.known_threads.append(tid)
 
     all_threads: list[str] = list(st.session_state.known_threads)
 
-    col_new, col_custom = st.columns(2)
+    col_new, col_refresh = st.columns(2)
     with col_new:
-        if st.button("➕ New Thread", use_container_width=True):
-            new_tid = f"session-{uuid.uuid4().hex[:6]}"
-            st.session_state.known_threads.insert(0, new_tid)
-            st.session_state.thread_id = new_tid
+        if st.button("➕ New Chat", use_container_width=True):
+            new_id = f"session-{uuid.uuid4().hex[:6]}"
+            st.session_state.known_threads.insert(0, new_id)
+            st.session_state.thread_id = new_id
             st.rerun()
-    with col_custom:
-        if st.button("🔄 Refresh DB", use_container_width=True):
+    with col_refresh:
+        if st.button("🔄 Refresh", use_container_width=True):
             st.rerun()
 
-    selected_thread = st.selectbox(
-        "Active Conversation Thread",
+    picked_thread = st.selectbox(
+        "Active Chat Thread",
         options=all_threads,
         index=all_threads.index(st.session_state.thread_id),
-        format_func=lambda tid: f"💬 {tid} (Saved)" if tid in db_threads_set else f"🆕 {tid}",
-        help="Switch freely between new and SQLite-persisted conversation threads.",
+        format_func=lambda tid: f"💬 {tid} (Saved)" if tid in db_set else f"🆕 {tid}",
+        help="Switch between your saved chats anytime.",
     )
-    if selected_thread != st.session_state.thread_id:
-        st.session_state.thread_id = selected_thread
+    if picked_thread != st.session_state.thread_id:
+        st.session_state.thread_id = picked_thread
         st.rerun()
 
     st.divider()
-    st.subheader("🛡️ Resilience & Error Demo")
+    st.subheader("🛡️ Error Handling Test")
     sim_error = st.toggle(
         "Simulate Web Search Outage (504)",
         value=get_simulate_web_error(),
-        help=(
-            "Forces `web_search` to raise a GatewayTimeoutError so you can observe "
-            "LangGraph catch the failure gracefully and pivot to local docs & ArXiv."
-        ),
+        help="Forces web_search to time out so you can test how the agent recovers using backup tools.",
     )
     set_simulate_web_error(sim_error)
     if sim_error:
-        st.warning("Fault injection active: `web_search` will simulate an HTTP 504 timeout.")
+        st.warning("Test mode ON: web_search will simulate a 504 timeout.")
 
     st.divider()
     st.subheader("📂 Local Knowledge Base")
@@ -201,23 +176,20 @@ with st.sidebar:
         [p.name for p in KNOWLEDGE_BASE_DIR.glob("*.md")]
         + [p.name for p in KNOWLEDGE_BASE_DIR.glob("*.txt")]
     )
-    st.caption(f"{len(kb_files)} indexed document(s) in `knowledge_base/`")
-    with st.expander("View / Upload Documents"):
+    st.caption(f"{len(kb_files)} local file(s) in `knowledge_base/`")
+    with st.expander("View / Upload Files"):
         for fname in kb_files:
             st.markdown(f"- `{fname}`")
-        uploaded = st.file_uploader("Add `.md` or `.txt` file", type=["md", "txt"])
+        uploaded = st.file_uploader("Upload `.md` or `.txt` file", type=["md", "txt"])
         if uploaded is not None:
-            dest = KNOWLEDGE_BASE_DIR / uploaded.name
-            dest.write_bytes(uploaded.getvalue())
-            st.success(f"Added `{uploaded.name}` to knowledge base!")
+            (KNOWLEDGE_BASE_DIR / uploaded.name).write_bytes(uploaded.getvalue())
+            st.success(f"Added `{uploaded.name}`!")
 
 
-# ==============================================================================
-# Build Graph Instance & Hydrate Persisted Thread State
-# ==============================================================================
+# --- Build Graph & Load Chat History ---
 
-active_config = load_config(
-    provider_override=effective_provider,
+cfg = load_config(
+    provider_override=active_provider,
     api_key_override=api_key_input,
     model_override=model_choice,
     max_iterations_override=max_iter,
@@ -225,46 +197,33 @@ active_config = load_config(
 
 
 @st.cache_resource(show_spinner=False)
-def get_cached_graph_v3(provider: str, api_key: str, model_name: str, db_path_str: str):
-    """Compile and cache the LangGraph state machine with SQLite persistence."""
-    cfg = load_config(
-        provider_override=provider,
-        api_key_override=api_key,
-        model_override=model_name,
-    )
-    return build_research_graph(config=cfg)
+def get_graph(provider: str, api_key: str, model_name: str, db_path_str: str):
+    """Cache the compiled LangGraph instance for the active settings."""
+    run_cfg = load_config(provider_override=provider, api_key_override=api_key, model_override=model_name)
+    return build_research_graph(config=run_cfg)
 
-
-# ==============================================================================
-# Main Header
-# ==============================================================================
 
 st.title("🔬 Research Assistant Agent")
-st.caption("Ask any research topic—grounded with web search, academic papers, and internal documents.")
+st.caption("Ask any research question — backed by web search, academic papers, and local notes.")
 
-effective_api_key = getattr(active_config, "api_key", "")
-if not effective_api_key or "your_" in effective_api_key:
+api_key = getattr(cfg, "api_key", "")
+if not api_key or "your_" in api_key:
     st.info(
-        f"🔑 **Setup Required:** Enter your free **{effective_meta['label']}** key in the left sidebar "
-        f"(get one free at {effective_meta['key_url']}) to start chatting with the Research Assistant."
+        f"🔑 **Quick Setup:** Paste your free **{active_info['label']}** API key in the left sidebar "
+        f"(get one free at {active_info['key_url']}) to start."
     )
     st.stop()
 
-graph = get_cached_graph_v3(
-    active_config.provider,
-    effective_api_key,
-    active_config.model_name,
-    str(active_config.checkpoint_db_path),
-)
-thread_config = {"configurable": {"thread_id": st.session_state.thread_id}}
+graph = get_graph(cfg.provider, api_key, cfg.model_name, str(cfg.checkpoint_db_path))
+thread_cfg = {"configurable": {"thread_id": st.session_state.thread_id}}
 
-# Fetch persisted state from SQLite checkpointer
-snapshot = graph.get_state(thread_config)
-persisted_values: dict[str, Any] = snapshot.values if snapshot and snapshot.values else {}
-persisted_messages = persisted_values.get("messages", [])
-persisted_sources = persisted_values.get("sources", [])
+snapshot = graph.get_state(thread_cfg)
+saved_state: dict[str, Any] = snapshot.values if snapshot and snapshot.values else {}
+chat_history = saved_state.get("messages", [])
+saved_sources = saved_state.get("sources", [])
 
-if not persisted_messages:
+# Show 3 starter ideas only when the chat is empty
+if not chat_history:
     c1, c2, c3 = st.columns(3)
     with c1:
         if st.button("Compare LangGraph vs. Linear Chains", use_container_width=True):
@@ -285,11 +244,8 @@ if not persisted_messages:
                 "hallucinations in enterprise RAG systems."
             )
 
-# ==============================================================================
-# Render Persisted Conversation History
-# ==============================================================================
-
-for idx, msg in enumerate(persisted_messages):
+# Render previous messages from SQLite
+for idx, msg in enumerate(chat_history):
     if isinstance(msg, HumanMessage):
         with st.chat_message("user"):
             st.markdown(extract_text_content(msg.content))
@@ -298,95 +254,83 @@ for idx, msg in enumerate(persisted_messages):
             st.markdown(extract_text_content(msg.content))
             meta = st.session_state.turn_traces.get((st.session_state.thread_id, idx))
             if meta:
-                with st.expander("🧭 View Turn Execution Trace & Diagnostics"):
-                    if meta.get("errors"):
-                        for err in meta["errors"]:
-                            st.warning(f"Gracefully Handled Error: {err}")
+                with st.expander("🧭 View Steps Taken"):
+                    for err in meta.get("errors", []):
+                        st.warning(f"Handled Error: {err}")
                     for step in meta.get("trace", []):
-                        badge = "✅" if step.get("status") == "ok" else "⚠️"
-                        st.markdown(f"- {badge} **`{step.get('node')}`**: {step.get('summary')}")
+                        icon = "✅" if step.get("status") == "ok" else "⚠️"
+                        st.markdown(f"- {icon} **`{step.get('node')}`**: {step.get('summary')}")
 
-# Show cumulative thread source bank in sidebar once hydrated
+# Show saved sources list in the sidebar
 with st.sidebar:
     st.divider()
-    st.subheader(f"📚 Thread Sources ({len(persisted_sources)})")
-    if not persisted_sources:
-        st.caption("Sources cited in this thread will appear here automatically.")
+    st.subheader(f"📚 Thread Sources ({len(saved_sources)})")
+    if not saved_sources:
+        st.caption("Sources used in this chat will show up here.")
     else:
-        for src in persisted_sources:
+        for src in saved_sources:
             st.markdown(
                 f"**[{src.get('citation_id')}] {src.get('title')}**  \n"
                 f"*{src.get('source_type')}* — `{src.get('url')}`"
             )
 
-# ==============================================================================
-# Handle New User Turn (Chat Input or Quick-Start Demo Button)
-# ==============================================================================
+# --- Handle New User Question ---
 
-chat_prompt = st.chat_input("Ask a research topic or follow-up question...")
-user_query = st.session_state.pending_prompt or chat_prompt
+typed_prompt = st.chat_input("Ask a research topic or follow-up question...")
+prompt = st.session_state.pending_prompt or typed_prompt
 if st.session_state.pending_prompt:
     st.session_state.pending_prompt = None
 
-if user_query:
+if prompt:
     with st.chat_message("user"):
-        st.markdown(user_query)
+        st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        live_trace: list[dict[str, Any]] = []
-        handled_errors: list[str] = []
+        steps_log: list[dict[str, Any]] = []
+        turn_errors: list[str] = []
 
-        with st.status("Executing LangGraph Research Workflow...", expanded=True) as status_box:
+        with st.status("Researching...", expanded=True) as status_box:
             try:
                 for event in graph.stream(
-                    {
-                        "messages": [HumanMessage(content=user_query)],
-                        "max_iterations": active_config.max_iterations,
-                    },
-                    config=thread_config,
+                    {"messages": [HumanMessage(content=prompt)], "max_iterations": cfg.max_iterations},
+                    config=thread_cfg,
                     stream_mode="updates",
                 ):
-                    for node_name, node_update in event.items():
-                        trace_items = node_update.get("execution_trace", [])
-                        if trace_items:
-                            latest = trace_items[-1]
-                            live_trace.append(latest)
+                    for node_name, update in event.items():
+                        traces = update.get("execution_trace", [])
+                        if traces:
+                            latest = traces[-1]
+                            steps_log.append(latest)
                             icon = "⚠️" if latest.get("status") in {"error", "warning"} else "✅"
                             st.write(f"{icon} **`{node_name}`** — {latest.get('summary', '')}")
-                        if node_update.get("errors"):
-                            handled_errors = list(node_update["errors"])
+                        if update.get("errors"):
+                            turn_errors = list(update["errors"])
 
-                status_box.update(
-                    label="Research workflow complete!",
-                    state="complete",
-                    expanded=False,
-                )
+                status_box.update(label="Research complete!", state="complete", expanded=False)
             except Exception as exc:
-                status_box.update(label="Execution error encountered", state="error", expanded=True)
-                st.error(f"Unexpected runtime error: {exc}")
+                status_box.update(label="Something went wrong", state="error", expanded=True)
+                st.error(f"Error: {exc}")
                 st.stop()
 
-        # Retrieve updated persisted state after graph completion
-        updated_snapshot = graph.get_state(thread_config)
-        updated_values = updated_snapshot.values if updated_snapshot else {}
-        updated_messages = updated_values.get("messages", [])
-        updated_sources = updated_values.get("sources", [])
+        # Reload updated chat state from SQLite
+        latest_snap = graph.get_state(thread_cfg)
+        latest_vals = latest_snap.values if latest_snap else {}
+        latest_msgs = latest_vals.get("messages", [])
+        latest_sources = latest_vals.get("sources", [])
 
-        if handled_errors:
-            for err in handled_errors:
-                st.warning(f"🛡️ **Graceful Error Recovery:** {err}")
+        for err in turn_errors:
+            st.warning(f"🛡️ **Error Handled:** {err}")
 
-        if updated_messages:
-            final_msg = updated_messages[-1]
-            st.markdown(extract_text_content(final_msg.content))
-            st.session_state.turn_traces[(st.session_state.thread_id, len(updated_messages) - 1)] = {
-                "trace": live_trace,
-                "errors": handled_errors,
+        if latest_msgs:
+            st.markdown(extract_text_content(latest_msgs[-1].content))
+            st.session_state.turn_traces[(st.session_state.thread_id, len(latest_msgs) - 1)] = {
+                "trace": steps_log,
+                "errors": turn_errors,
             }
 
-        if updated_sources:
-            with st.expander(f"📚 Verified Sources in Thread ({len(updated_sources)})", expanded=False):
-                for src in updated_sources:
+        if latest_sources:
+            with st.expander(f"📚 Sources Used in This Chat ({len(latest_sources)})", expanded=False):
+                for src in latest_sources:
                     st.markdown(
                         f"- **[{src.get('citation_id')}] {src.get('title')}** "
                         f"(*{src.get('source_type')}*) — `{src.get('url')}`"

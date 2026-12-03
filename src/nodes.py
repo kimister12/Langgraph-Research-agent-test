@@ -1,18 +1,11 @@
 """
-LangGraph Node Implementations and Conditional Edge Routers.
+LangGraph node functions and conditional routing logic.
 
-Architecture consists of 4 specialized nodes and 2 conditional edges:
-1. `planner_node`: Analyzes query & multi-turn context; creates a structured plan.
-   -> Conditional Edge `route_after_planner`: routes to `researcher` OR fast-paths
-      directly to `responder` for conversational follow-ups.
-2. `researcher_node`: Selects and parameterizes tool calls (`web_search`,
-   `retrieve_local_documents`, `arxiv_paper_search`) based on plan & gathered data.
-   -> Conditional Edge `route_after_researcher`: loops to `execute_tools` while
-      tool calls remain within `max_iterations`, otherwise routes to `responder`.
-3. `execute_tools_node`: Resiliently executes tools, catches timeouts/exceptions
-   without crashing, and populates deduplicated `sources` in state.
-4. `responder_node`: Synthesizes grounded findings with inline `[n]` citations and
-   a formatted References section.
+Nodes:
+1. planner       - checks if the question needs search tools or can use chat memory
+2. researcher    - picks which tools to call based on the plan
+3. execute_tools - runs the tools, saves sources, and catches errors safely
+4. responder     - writes the final answer with [1], [2] citations
 """
 
 from __future__ import annotations
@@ -34,10 +27,7 @@ from src.tools import RESEARCH_TOOLS, TOOLS_BY_NAME
 
 
 def extract_text_content(content: Any) -> str:
-    """
-    Normalize LLM message content into a plain string.
-    Handles both standard string content and Gemini 2.5 list-of-blocks format.
-    """
+    """Turn model output into plain text (handles both string and block-list formats)."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -51,263 +41,224 @@ def extract_text_content(content: Any) -> str:
     return str(content or "")
 
 
-def _format_conversation_summary(messages: list[BaseMessage], max_turns: int = 6) -> str:
-    """Extract recent user/assistant dialogue turns (excluding raw tool JSON)."""
-    dialogue: list[str] = []
-    for msg in messages[:-1]:  # Exclude the latest HumanMessage being planned
+def _summarize_history(messages: list[BaseMessage], max_turns: int = 6) -> str:
+    """Build a short text summary of recent user/assistant turns for the planner."""
+    lines: list[str] = []
+    for msg in messages[:-1]:
         if isinstance(msg, HumanMessage):
             text = extract_text_content(msg.content).strip()
             if text:
-                dialogue.append(f"User: {text[:350]}")
+                lines.append(f"User: {text[:350]}")
         elif isinstance(msg, AIMessage) and not msg.tool_calls:
             text = extract_text_content(msg.content).strip()
             if text:
-                dialogue.append(f"Assistant: {text[:450]}...")
-    if not dialogue:
-        return "No prior conversation turns in this thread."
-    return "\n".join(dialogue[-max_turns:])
+                lines.append(f"Assistant: {text[:450]}...")
+    if not lines:
+        return "No previous messages in this chat yet."
+    return "\n".join(lines[-max_turns:])
 
 
-def _format_sources_for_prompt(sources: list[SourceRecord]) -> str:
-    """Render registered state sources as a numbered reference catalogue."""
+def _format_sources(sources: list[SourceRecord]) -> str:
+    """Format saved sources into a numbered list for the responder prompt."""
     if not sources:
-        return "No verified sources collected in this thread yet."
+        return "No sources collected yet."
 
-    lines: list[str] = []
+    blocks: list[str] = []
     for src in sources:
-        cid = src.get("citation_id", "?")
-        title = src.get("title", "Untitled")
-        stype = src.get("source_type", "Source")
-        url = src.get("url", "")
-        snippet = src.get("snippet", "")
-        lines.append(
-            f"[{cid}] {title}\n"
-            f"    Type: {stype} | Location: {url}\n"
-            f"    Excerpt: {snippet}"
+        blocks.append(
+            f"[{src.get('citation_id', '?')}] {src.get('title', 'Untitled')}\n"
+            f"    Type: {src.get('source_type', 'Source')} | Link: {src.get('url', '')}\n"
+            f"    Excerpt: {src.get('snippet', '')}"
         )
-    return "\n\n".join(lines)
+    return "\n\n".join(blocks)
 
 
-# ==============================================================================
-# Node Factories (Parameterized by ChatModel for easy testing & runtime config)
-# ==============================================================================
+# --- Node 1: Planner ---
 
 def make_planner_node(llm: BaseChatModel) -> Callable[[ResearchState], dict[str, Any]]:
-    """Create the `planner` node bound to the configured LLM."""
+    """Creates the planner node using the active LLM."""
 
     def planner_node(state: ResearchState) -> dict[str, Any]:
         messages = state.get("messages", [])
-        existing_sources = state.get("sources", [])
-        max_iterations = state.get("max_iterations", 3)
+        saved_sources = state.get("sources", [])
+        max_iter = state.get("max_iterations", 3)
 
-        # Locate latest user query
-        current_query = ""
+        # Grab the latest user message
+        query = ""
         for msg in reversed(messages):
             if isinstance(msg, HumanMessage):
-                current_query = extract_text_content(msg.content).strip()
+                query = extract_text_content(msg.content).strip()
                 break
 
-        # Graceful validation for empty / whitespace input
-        if not current_query:
-            trace_entry = {
-                "node": "planner",
-                "status": "warning",
-                "summary": "Received empty query; skipping external tool execution.",
-            }
+        # Handle blank input safely without calling any tools
+        if not query:
             return {
                 "current_query": "",
                 "iteration_count": 0,
-                "max_iterations": max_iterations,
-                "errors": ["Input validation warning: User query was empty."],
+                "max_iterations": max_iter,
+                "errors": ["Empty query received."],
                 "research_plan": {
                     "needs_external_research": False,
-                    "reasoning": "Query is empty; ask user to provide a research topic.",
+                    "reasoning": "User sent an empty message.",
                     "sub_queries": [],
                     "recommended_tools": [],
                 },
-                "execution_trace": [trace_entry],
+                "execution_trace": [
+                    {"node": "planner", "status": "warning", "summary": "Empty query; skipping search."}
+                ],
             }
 
-        conv_summary = _format_conversation_summary(messages)
-        known_source_titles = (
-            ", ".join(f"[{s.get('citation_id')}] {s.get('title')}" for s in existing_sources)
-            if existing_sources
+        history_text = _summarize_history(messages)
+        source_titles = (
+            ", ".join(f"[{s.get('citation_id')}] {s.get('title')}" for s in saved_sources)
+            if saved_sources
             else "None"
         )
 
         system_prompt = (
-            "You are the Strategic Research Planner for an AI Research Assistant.\n"
-            "Analyze the user's latest request alongside prior conversation history and "
-            "already-collected sources.\n\n"
-            "Available research tools:\n"
-            "1. `retrieve_local_documents`: Internal technical briefs on Agentic AI, LangGraph, "
-            "Enterprise RAG, Citation Grounding, Malaysia/ASEAN AI Ecosystem (NAIO, PDPA), and LLM Cost/Latency.\n"
-            "2. `web_search`: Live internet search for current industry facts, news, and general knowledge.\n"
-            "3. `arxiv_paper_search`: Academic computer science & AI research preprints from ArXiv.\n\n"
-            "Routing Rules:\n"
-            "- Set `needs_external_research = True` whenever the user introduces a new topic, asks for "
-            "new facts/comparisons/papers, or explicitly asks to search/verify information.\n"
-            "- Set `needs_external_research = False` ONLY when the user asks a pure follow-up transformation "
-            "of already-gathered context (e.g., 'Summarize your previous answer in 3 bullet points', "
-            "'Format those findings as a markdown table', or 'What did I ask earlier?') AND sufficient "
-            "sources already exist in thread state.\n"
-            "- When `needs_external_research = True`, generate 1 to 3 concise, high-signal `sub_queries` "
-            "and recommend at least 2 complementary tools where appropriate.\n\n"
-            "Return ONLY a valid JSON object with these exact keys (no markdown commentary):\n"
+            "You are the Strategic Research Planner for an AI research assistant.\n"
+            "Look at the user's latest question, past chat messages, and saved sources.\n\n"
+            "Available tools:\n"
+            "1. `retrieve_local_documents`: searches local notes in knowledge_base/ "
+            "(LangGraph, RAG, Malaysia AI / NAIO / PDPA, LLM cost).\n"
+            "2. `web_search`: searches the web for news and general info.\n"
+            "3. `arxiv_paper_search`: searches ArXiv/OpenAlex for academic papers.\n\n"
+            "Rules:\n"
+            "- Set `needs_external_research = true` if the user asks about a new topic or wants new facts/papers.\n"
+            "- Set `needs_external_research = false` ONLY for follow-ups about things we already answered "
+            "(like 'turn that into a table' or 'summarize the previous answer') when sources already exist.\n"
+            "- If searching, create 1 to 3 short `sub_queries` and pick useful tools.\n\n"
+            "Reply with ONLY a JSON object using these keys:\n"
             "{\n"
             '  "needs_external_research": true,\n'
-            '  "reasoning": "Brief explanation",\n'
+            '  "reasoning": "Short explanation",\n'
             '  "sub_queries": ["query 1", "query 2"],\n'
             '  "recommended_tools": ["retrieve_local_documents", "web_search"]\n'
             "}"
         )
 
         user_prompt = (
-            f"Prior Conversation Summary:\n{conv_summary}\n\n"
-            f"Sources Already in Thread Memory:\n{known_source_titles}\n\n"
-            f"Latest User Request:\n{current_query}"
+            f"Previous Conversation:\n{history_text}\n\n"
+            f"Saved Sources in Thread:\n{source_titles}\n\n"
+            f"Latest User Request:\n{query}"
         )
 
         errors: list[str] = []
         try:
-            raw_resp = llm.invoke(
-                [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
-            )
-            raw_text = extract_text_content(raw_resp.content).strip()
-            # Extract JSON block cleanly even if wrapped in ```json fences
-            start_idx = raw_text.find("{")
-            end_idx = raw_text.rfind("}")
-            if start_idx == -1 or end_idx == -1 or end_idx <= start_idx:
-                raise ValueError("Planner response did not contain a JSON object.")
-            parsed_json = json.loads(raw_text[start_idx : end_idx + 1])
-            plan_obj = ResearchPlanSchema.model_validate(parsed_json)
-            plan_dict = plan_obj.model_dump()
+            reply = llm.invoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
+            text = extract_text_content(reply.content).strip()
+            # Pull out the JSON object even if the model wraps it in ```json ... ```
+            start = text.find("{")
+            end = text.rfind("}")
+            if start == -1 or end == -1 or end <= start:
+                raise ValueError("Planner output did not include valid JSON.")
+            plan_data = ResearchPlanSchema.model_validate(json.loads(text[start : end + 1])).model_dump()
         except Exception as exc:
-            # Graceful fallback plan if LLM encounters an API/parsing hiccup
-            errors.append(f"Planner JSON fallback triggered: {exc}")
-            plan_dict = {
+            # Fall back to normal search if JSON parsing fails
+            errors.append(f"Planner fallback used: {exc}")
+            plan_data = {
                 "needs_external_research": True,
-                "reasoning": "Defaulted to multi-source research after planner fallback.",
-                "sub_queries": [current_query],
+                "reasoning": "Defaulted to searching local docs and web.",
+                "sub_queries": [query],
                 "recommended_tools": ["retrieve_local_documents", "web_search"],
             }
 
-        route_label = (
-            "External Research Required"
-            if plan_dict.get("needs_external_research", True)
-            else "Direct Synthesis from Thread Memory"
-        )
-        trace_entry = {
+        action_label = "Searching external tools" if plan_data.get("needs_external_research", True) else "Answering from chat memory"
+        trace_step = {
             "node": "planner",
             "status": "ok" if not errors else "warning",
-            "summary": f"{route_label} — {plan_dict.get('reasoning', '')}",
-            "sub_queries": plan_dict.get("sub_queries", []),
-            "recommended_tools": plan_dict.get("recommended_tools", []),
+            "summary": f"{action_label} — {plan_data.get('reasoning', '')}",
+            "sub_queries": plan_data.get("sub_queries", []),
+            "recommended_tools": plan_data.get("recommended_tools", []),
         }
 
         return {
-            "current_query": current_query,
-            "research_plan": plan_dict,
+            "current_query": query,
+            "research_plan": plan_data,
             "iteration_count": 0,
-            "max_iterations": max_iterations,
+            "max_iterations": max_iter,
             "errors": errors,
-            "execution_trace": [trace_entry],
+            "execution_trace": [trace_step],
         }
 
     return planner_node
 
 
+# --- Node 2: Researcher ---
+
 def make_researcher_node(llm: BaseChatModel) -> Callable[[ResearchState], dict[str, Any]]:
-    """Create the `researcher` node capable of calling multiple research tools."""
-    llm_with_tools = llm.bind_tools(RESEARCH_TOOLS)
+    """Creates the researcher node with all research tools attached."""
+    tool_llm = llm.bind_tools(RESEARCH_TOOLS)
 
     def researcher_node(state: ResearchState) -> dict[str, Any]:
         messages = state.get("messages", [])
         plan = state.get("research_plan", {})
         iteration = state.get("iteration_count", 0)
-        max_iterations = state.get("max_iterations", 3)
+        max_iter = state.get("max_iterations", 3)
         sources = state.get("sources", [])
         errors = list(state.get("errors", []))
         trace = list(state.get("execution_trace", []))
 
-        # Hard guardrail: if we have already reached max_iterations, stop calling tools
-        # and transition cleanly to `responder` without appending dangling tool_calls.
-        if iteration >= max_iterations:
+        # Stop calling tools if we already hit the loop limit
+        if iteration >= max_iter:
             trace.append(
                 {
                     "node": "researcher",
                     "status": "ok",
-                    "summary": (
-                        f"Reached max research iterations ({iteration}/{max_iterations}); "
-                        "handing off gathered evidence to Responder."
-                    ),
+                    "summary": f"Reached max tool rounds ({iteration}/{max_iter}); moving to responder.",
                 }
             )
             return {"execution_trace": trace}
 
-        error_notice = (
-            "\nIMPORTANT — Tool Errors Encountered Earlier This Turn:\n"
+        err_note = (
+            "\nNote — Errors seen earlier in this turn:\n"
             + "\n".join(f"- {e}" for e in errors)
-            + "\nDo NOT retry a failing tool identically; pivot to alternative healthy tools!"
+            + "\nDo not retry a broken tool; use another working tool instead."
             if errors
             else ""
         )
 
         system_prompt = (
-            "You are the Senior Research Investigator in a LangGraph workflow.\n"
-            f"Current Tool Iteration: {iteration + 1} of {max_iterations}.\n"
-            f"Planned Sub-Queries: {json.dumps(plan.get('sub_queries', []))}\n"
-            f"Recommended Tools: {json.dumps(plan.get('recommended_tools', []))}\n"
-            f"Verified Sources Collected So Far: {len(sources)}\n"
-            f"{error_notice}\n\n"
+            "You are the researcher step in a LangGraph agent.\n"
+            f"Search round: {iteration + 1} of {max_iter}.\n"
+            f"Planned queries: {json.dumps(plan.get('sub_queries', []))}\n"
+            f"Suggested tools: {json.dumps(plan.get('recommended_tools', []))}\n"
+            f"Sources collected so far: {len(sources)}\n"
+            f"{err_note}\n\n"
             "Instructions:\n"
-            "1. If you still need evidence to thoroughly answer the user's request, invoke "
-            "one or more tools (`retrieve_local_documents`, `web_search`, `arxiv_paper_search`). "
-            "Prefer combining at least 2 complementary tools (e.g., local documents + web or ArXiv) "
-            "on the first iteration when investigating broad or technical topics.\n"
-            "2. Once you have gathered sufficient multi-source evidence from previous tool calls "
-            "(or all relevant healthy tools have been queried), DO NOT call any more tools—simply "
-            "respond briefly with 'RESEARCH_COMPLETE' so the Responder node can write the final cited report."
+            "1. Call one or more tools (`retrieve_local_documents`, `web_search`, `arxiv_paper_search`) "
+            "if you still need info. Try combining at least 2 tools on broad topics.\n"
+            "2. Once you have enough info to answer well, do NOT call any more tools — just reply "
+            "'RESEARCH_COMPLETE' so the responder node can write the final answer."
         )
 
         try:
-            response: AIMessage = llm_with_tools.invoke(
-                [SystemMessage(content=system_prompt), *messages]
-            )
+            reply: AIMessage = tool_llm.invoke([SystemMessage(content=system_prompt), *messages])
         except Exception as exc:
-            err_msg = f"Researcher LLM call failed ({exc}); routing to responder with existing state."
-            errors.append(err_msg)
-            trace.append({"node": "researcher", "status": "error", "summary": err_msg})
+            msg = f"Researcher model call failed ({exc}); moving to responder."
+            errors.append(msg)
+            trace.append({"node": "researcher", "status": "error", "summary": msg})
             return {"errors": errors, "execution_trace": trace}
 
-        tool_calls = getattr(response, "tool_calls", None) or []
-        if tool_calls:
-            called_names = [tc.get("name", "unknown") for tc in tool_calls]
+        calls = getattr(reply, "tool_calls", None) or []
+        if calls:
+            names = [tc.get("name", "unknown") for tc in calls]
             trace.append(
                 {
                     "node": "researcher",
                     "status": "ok",
-                    "summary": (
-                        f"Iteration {iteration + 1}: Dispatching {len(tool_calls)} tool call(s): "
-                        f"{', '.join(called_names)}"
-                    ),
-                    "tool_calls": [
-                        {"name": tc.get("name"), "args": tc.get("args")} for tc in tool_calls
-                    ],
+                    "summary": f"Round {iteration + 1}: Calling {', '.join(names)}",
+                    "tool_calls": [{"name": tc.get("name"), "args": tc.get("args")} for tc in calls],
                 }
             )
-            return {
-                "messages": [response],
-                "execution_trace": trace,
-            }
+            return {"messages": [reply], "execution_trace": trace}
 
-        # No further tool calls needed -> do not append an extra intermediate AIMessage
-        # so message history stays cleanly structured for `responder`.
+        # Done searching — skip adding an extra chat message so responder writes the only reply
         trace.append(
             {
                 "node": "researcher",
                 "status": "ok",
-                "summary": "Evidence sufficiency confirmed; routing to Responder for grounded synthesis.",
+                "summary": "Enough info gathered; handing off to responder.",
             }
         )
         return {"execution_trace": trace}
@@ -315,204 +266,182 @@ def make_researcher_node(llm: BaseChatModel) -> Callable[[ResearchState], dict[s
     return researcher_node
 
 
+# --- Node 3: Tool Executor ---
+
 def execute_tools_node(state: ResearchState) -> dict[str, Any]:
     """
-    Resilient Tool Executor Node.
-
-    Executes every tool call requested by the latest `AIMessage`, captures structured
-    source metadata for `state["sources"]`, and catches any runtime/network exceptions
-    gracefully so the agent can recover without crashing.
+    Runs each tool requested by the researcher.
+    Saves returned links/docs into `sources` and catches any errors safely.
     """
     messages = state.get("messages", [])
     iteration = state.get("iteration_count", 0)
     errors = list(state.get("errors", []))
     trace = list(state.get("execution_trace", []))
 
-    last_message = messages[-1] if messages else None
-    tool_calls = getattr(last_message, "tool_calls", []) if isinstance(last_message, AIMessage) else []
+    last_msg = messages[-1] if messages else None
+    calls = getattr(last_msg, "tool_calls", []) if isinstance(last_msg, AIMessage) else []
 
-    tool_messages: list[ToolMessage] = []
-    discovered_sources: list[SourceRecord] = []
+    tool_replies: list[ToolMessage] = []
+    new_sources: list[SourceRecord] = []
 
-    for tc in tool_calls:
-        tool_name = tc.get("name", "")
-        tool_args = tc.get("args", {})
-        tool_call_id = tc.get("id", f"call_{iteration}_{tool_name}")
+    for tc in calls:
+        name = tc.get("name", "")
+        args = tc.get("args", {})
+        call_id = tc.get("id", f"call_{iteration}_{name}")
 
-        tool_fn = TOOLS_BY_NAME.get(tool_name)
+        tool_fn = TOOLS_BY_NAME.get(name)
         if tool_fn is None:
-            err_text = f"Unknown tool `{tool_name}` requested by model."
-            errors.append(err_text)
-            fallback_payload = json.dumps(
-                {
-                    "tool": tool_name,
-                    "status": "error",
-                    "error": err_text,
-                    "available_tools": list(TOOLS_BY_NAME.keys()),
-                }
+            err = f"Unknown tool `{name}`."
+            errors.append(err)
+            tool_replies.append(
+                ToolMessage(
+                    content=json.dumps({"tool": name, "status": "error", "error": err}),
+                    name=name,
+                    tool_call_id=call_id,
+                )
             )
-            tool_messages.append(
-                ToolMessage(content=fallback_payload, name=tool_name, tool_call_id=tool_call_id)
-            )
-            trace.append(
-                {"node": "execute_tools", "tool": tool_name, "status": "error", "summary": err_text}
-            )
+            trace.append({"node": "execute_tools", "tool": name, "status": "error", "summary": err})
             continue
 
         try:
-            raw_output: str = tool_fn.invoke(tool_args)
+            raw_out: str = tool_fn.invoke(args)
 
-            # Parse structured results to register verifiable citations in state
-            parsed_count = 0
+            # Pull structured results into state["sources"] for citations
+            found = 0
             try:
-                parsed = json.loads(raw_output)
-                for item in parsed.get("results", []):
+                data = json.loads(raw_out)
+                for item in data.get("results", []):
                     if item.get("url"):
-                        discovered_sources.append(
+                        new_sources.append(
                             {
                                 "title": item.get("title", "Untitled Source"),
                                 "url": item.get("url", ""),
                                 "snippet": item.get("snippet", ""),
-                                "source_type": item.get("source_type", tool_name),
+                                "source_type": item.get("source_type", name),
                             }
                         )
-                        parsed_count += 1
+                        found += 1
             except json.JSONDecodeError:
                 pass
 
-            tool_messages.append(
-                ToolMessage(content=raw_output, name=tool_name, tool_call_id=tool_call_id)
-            )
+            tool_replies.append(ToolMessage(content=raw_out, name=name, tool_call_id=call_id))
             trace.append(
                 {
                     "node": "execute_tools",
-                    "tool": tool_name,
-                    "args": tool_args,
+                    "tool": name,
+                    "args": args,
                     "status": "ok",
-                    "summary": f"`{tool_name}` succeeded ({parsed_count} source(s) retrieved).",
+                    "summary": f"`{name}` returned {found} source(s).",
                 }
             )
         except Exception as exc:
-            # Graceful error capture: record diagnostic state & inform Researcher via ToolMessage
-            friendly_err = f"Tool `{tool_name}` failed gracefully: {exc}"
-            errors.append(friendly_err)
-            error_payload = json.dumps(
+            # Catch tool failures cleanly and tell the researcher to try another tool
+            err_msg = f"Tool `{name}` failed: {exc}"
+            errors.append(err_msg)
+            fallback_msg = json.dumps(
                 {
-                    "tool": tool_name,
+                    "tool": name,
                     "status": "error",
                     "error": str(exc),
-                    "recovery_instruction": (
-                        "This tool encountered an operational error. Do NOT retry the same "
-                        "failing tool; instead gather evidence from `retrieve_local_documents` "
-                        "or `arxiv_paper_search`, or synthesize using already collected sources."
-                    ),
+                    "hint": "Try retrieve_local_documents or arxiv_paper_search instead.",
                 },
                 indent=2,
             )
-            tool_messages.append(
-                ToolMessage(content=error_payload, name=tool_name, tool_call_id=tool_call_id)
-            )
+            tool_replies.append(ToolMessage(content=fallback_msg, name=name, tool_call_id=call_id))
             trace.append(
                 {
                     "node": "execute_tools",
-                    "tool": tool_name,
-                    "args": tool_args,
+                    "tool": name,
+                    "args": args,
                     "status": "error",
-                    "summary": friendly_err,
+                    "summary": err_msg,
                 }
             )
 
     return {
-        "messages": tool_messages,
-        "sources": discovered_sources,
+        "messages": tool_replies,
+        "sources": new_sources,
         "iteration_count": iteration + 1,
         "errors": errors,
         "execution_trace": trace,
     }
 
 
+# --- Node 4: Responder ---
+
 def make_responder_node(llm: BaseChatModel) -> Callable[[ResearchState], dict[str, Any]]:
-    """Create the `responder` synthesis node that produces cited research answers."""
+    """Creates the final responder node that formats the cited answer."""
 
     def responder_node(state: ResearchState) -> dict[str, Any]:
         messages = state.get("messages", [])
-        current_query = state.get("current_query", "").strip()
+        query = state.get("current_query", "").strip()
         sources = state.get("sources", [])
         errors = list(state.get("errors", []))
         trace = list(state.get("execution_trace", []))
 
-        if not current_query:
-            polite_msg = AIMessage(
+        if not query:
+            reply = AIMessage(
                 content=(
-                    "Please enter a research topic or question so I can investigate it for you "
-                    "(for example: *'Compare LangGraph cyclic workflows against linear LLM chains'*)."
+                    "Please enter a research topic or question so I can look it up for you "
+                    "(for example: *'Compare LangGraph workflows against linear LLM chains'*)."
                 )
             )
-            trace.append(
-                {"node": "responder", "status": "warning", "summary": "Prompted user for non-empty input."}
-            )
-            return {"messages": [polite_msg], "execution_trace": trace}
+            trace.append({"node": "responder", "status": "warning", "summary": "Asked user for input."})
+            return {"messages": [reply], "execution_trace": trace}
 
-        sources_catalogue = _format_sources_for_prompt(sources)
-        error_context = (
-            "\nOperational Resilience Note (Errors Handled During Turn):\n"
+        source_list_text = _format_sources(sources)
+        err_note = (
+            "\nErrors handled during this turn:\n"
             + "\n".join(f"- {e}" for e in errors)
-            + "\nBriefly acknowledge if a primary tool experienced an outage and that you "
-            "automatically recovered using alternative verified tools."
+            + "\nBriefly mention if a search tool was unavailable and that backup sources were used."
             if errors
             else ""
         )
 
         system_prompt = (
-            "You are an Expert AI Research Assistant producing clear, well-structured, "
-            "evidence-backed responses.\n\n"
-            "Citation & Quality Requirements:\n"
-            "1. Ground factual claims strictly in the Verified Source Catalogue below and the "
-            "conversation history. Cite sources inline using bracketed numbers like `[1]`, `[2]`.\n"
-            "2. Maintain full multi-turn continuity—if the user refers to 'previous findings', "
-            "'the second point', or asks for a comparison table, honor the conversation context.\n"
-            "3. Organize complex research responses with clear Markdown headings, bullet points, "
-            "or comparison tables where helpful.\n"
-            "4. Conclude every factual response with a `### Sources` section listing ONLY the "
-            "sources you actually cited, formatted as:\n"
-            "   - `[id]` **Title** (*Source Type*) — `URL or Document Path`\n"
-            "5. Never fabricate URLs or citation numbers outside the Verified Source Catalogue.\n"
-            f"{error_context}\n\n"
-            f"=== VERIFIED SOURCE CATALOGUE ===\n{sources_catalogue}\n================================="
+            "You are a helpful AI research assistant. Write a clear, well-organized answer.\n\n"
+            "Rules:\n"
+            "1. Base your facts on the saved sources below and the conversation history. "
+            "Add inline citation numbers like `[1]`, `[2]`.\n"
+            "2. Keep context from earlier turns (e.g. if the user asks for a summary table of previous points).\n"
+            "3. Use clear Markdown headings, bullet points, or tables when helpful.\n"
+            "4. End with a `### Sources` section listing only the sources you cited:\n"
+            "   - `[id]` **Title** (*Source Type*) — `URL or file path`\n"
+            "5. Never make up URLs or citation numbers that are not in the list below.\n"
+            f"{err_note}\n\n"
+            f"=== VERIFIED SOURCE CATALOGUE ===\n{source_list_text}\n================================="
         )
 
         try:
-            final_response = llm.invoke([SystemMessage(content=system_prompt), *messages])
-            answer_text = extract_text_content(final_response.content).strip()
-            ai_message = AIMessage(content=answer_text)
+            resp = llm.invoke([SystemMessage(content=system_prompt), *messages])
+            answer = extract_text_content(resp.content).strip()
+            ai_msg = AIMessage(content=answer)
             trace.append(
                 {
                     "node": "responder",
                     "status": "ok",
-                    "summary": (
-                        f"Synthesized grounded response ({len(answer_text)} chars) with "
-                        f"{len(sources)} source(s) available in thread."
-                    ),
+                    "summary": f"Wrote final answer ({len(answer)} chars) using {len(sources)} source(s).",
                 }
             )
         except Exception as exc:
-            err_msg = f"Responder synthesis encountered an API error: {exc}"
-            errors.append(err_msg)
-            fallback_sources = "\n".join(
+            err_text = f"Responder failed: {exc}"
+            errors.append(err_text)
+            saved_lines = "\n".join(
                 f"- [{s.get('citation_id')}] **{s.get('title')}** — `{s.get('url')}`"
                 for s in sources
             )
-            fallback_content = (
-                "### Service Recovery Notice\n"
-                f"The language model encountered an unexpected error while formatting the final report (`{exc}`).\n\n"
-                "However, the following verified sources were successfully retrieved and preserved in your session state:\n"
-                f"{fallback_sources or '- No external sources retrieved yet.'}"
+            ai_msg = AIMessage(
+                content=(
+                    "### Notice\n"
+                    f"The AI model hit an error while writing the final summary (`{exc}`).\n\n"
+                    "Here are the sources collected in your session:\n"
+                    f"{saved_lines or '- No sources collected yet.'}"
+                )
             )
-            ai_message = AIMessage(content=fallback_content)
-            trace.append({"node": "responder", "status": "error", "summary": err_msg})
+            trace.append({"node": "responder", "status": "error", "summary": err_text})
 
         return {
-            "messages": [ai_message],
+            "messages": [ai_msg],
             "errors": errors,
             "execution_trace": trace,
         }
@@ -520,40 +449,23 @@ def make_responder_node(llm: BaseChatModel) -> Callable[[ResearchState], dict[st
     return responder_node
 
 
-# ==============================================================================
-# Conditional Edge Routers
-# ==============================================================================
+# --- Conditional Edges ---
 
-def route_after_planner(
-    state: ResearchState,
-) -> Literal["researcher", "responder"]:
-    """
-    Conditional Edge 1:
-    Routes to `researcher` if new external evidence is required, or fast-paths
-    directly to `responder` when follow-up queries can be answered from memory.
-    """
-    plan = state.get("research_plan", {})
+def route_after_planner(state: ResearchState) -> Literal["researcher", "responder"]:
+    """Go to researcher if we need new info, or skip straight to responder for follow-ups."""
     if not state.get("current_query", "").strip():
         return "responder"
-    if plan.get("needs_external_research", True):
-        return "researcher"
-    return "responder"
+    plan = state.get("research_plan", {})
+    return "researcher" if plan.get("needs_external_research", True) else "responder"
 
 
-def route_after_researcher(
-    state: ResearchState,
-) -> Literal["execute_tools", "responder"]:
-    """
-    Conditional Edge 2:
-    Inspects the latest message in `state["messages"]`. If the `researcher` node
-    emitted `tool_calls` AND `iteration_count < max_iterations`, routes to
-    `execute_tools`; otherwise transitions to `responder` for final synthesis.
-    """
+def route_after_researcher(state: ResearchState) -> Literal["execute_tools", "responder"]:
+    """Loop to execute_tools if the model requested tools and hasn't hit max_iterations."""
     messages = state.get("messages", [])
     iteration = state.get("iteration_count", 0)
-    max_iterations = state.get("max_iterations", 3)
+    max_iter = state.get("max_iterations", 3)
 
-    if iteration >= max_iterations or not messages:
+    if iteration >= max_iter or not messages:
         return "responder"
 
     last_msg = messages[-1]

@@ -1,8 +1,6 @@
 """
-Centralized configuration management for the Research Assistant Agent.
-
-Supports modern Free-Tier LLM providers (Google Gemini 3.x Free Tier, Groq Cloud
-Free Tier, and OpenRouter `:free` models) with zero deprecated 1.x / 2.x model IDs.
+App settings loader.
+Reads API keys and options from `.env` and sets up local project folders.
 """
 
 from __future__ import annotations
@@ -18,25 +16,24 @@ from src.llm_providers import (
     detect_provider_from_key,
 )
 
-# Schema stamp used by Streamlit Cloud hot-reload guard to refresh `sys.modules`
-__CONFIG_SCHEMA_VERSION__ = 5
+# Used by app.py to reload modules if Streamlit Cloud keeps an old version cached
+__CONFIG_SCHEMA_VERSION__ = 6
 
-# Resolve project root regardless of current working directory
+# Main project folders
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 KNOWLEDGE_BASE_DIR: Path = PROJECT_ROOT / "knowledge_base"
 DATA_DIR: Path = PROJECT_ROOT / "data"
 
-# Ensure runtime directories exist
 KNOWLEDGE_BASE_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-# Load .env file from project root if present
+# Load .env file if it exists
 load_dotenv(PROJECT_ROOT / ".env")
 
 
 @dataclass(frozen=True)
 class AgentConfig:
-    """Immutable configuration snapshot for an agent execution run."""
+    """Stores the active settings for running the research agent."""
 
     provider: str = "gemini"
     api_key: str = ""
@@ -47,7 +44,6 @@ class AgentConfig:
 
     @property
     def google_api_key(self) -> str:
-        """Backwards-compatible alias for `api_key`."""
         return self.api_key
 
 
@@ -57,44 +53,45 @@ def load_config(
     model_override: str | None = None,
     max_iterations_override: int | None = None,
 ) -> AgentConfig:
-    """
-    Build an AgentConfig using explicit overrides first, falling back to `.env`
-    variables and modern free-tier defaults.
-    """
-    inferred = detect_provider_from_key(api_key_override or "")
+    """Load config from arguments first, then fall back to .env and defaults."""
+    detected = detect_provider_from_key(api_key_override or "")
     provider = (
         provider_override
-        or inferred
+        or detected
         or os.getenv("LLM_PROVIDER", "gemini")
     ).strip().lower()
     if provider not in FREE_PROVIDER_CATALOG:
         provider = "gemini"
 
-    provider_meta = FREE_PROVIDER_CATALOG[provider]
-    env_var_name = provider_meta["env_var"]
+    info = FREE_PROVIDER_CATALOG[provider]
+    api_key = (api_key_override or os.getenv(info["env_var"], "")).strip()
 
-    api_key = (api_key_override or os.getenv(env_var_name, "")).strip()
-    default_model = next(iter(provider_meta["models"].keys()))
-    raw_model = (model_override or os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or default_model).strip()
+    default_model = next(iter(info["models"].keys()))
+    chosen_model = (
+        model_override
+        or os.getenv("LLM_MODEL")
+        or os.getenv("GEMINI_MODEL")
+        or default_model
+    ).strip()
 
-    # Block retired Gemini 1.x / 2.x strings if left in old environment variables
-    if provider == "gemini" and raw_model.lower().startswith(OUTDATED_GEMINI_PREFIXES):
+    # Ignore old Gemini 1.x / 2.x model names if left over in an old .env file
+    if provider == "gemini" and chosen_model.lower().startswith(OUTDATED_GEMINI_PREFIXES):
         model_name = default_model
-    elif raw_model:
-        model_name = raw_model
     else:
-        model_name = default_model
+        model_name = chosen_model or default_model
 
-    raw_max_iter = os.getenv("MAX_RESEARCH_ITERATIONS", "3")
+    # Keep max tool loops between 1 and 6
     try:
-        max_iterations = (
+        raw_iter = os.getenv("MAX_RESEARCH_ITERATIONS", "3")
+        max_iter = (
             max_iterations_override
             if max_iterations_override is not None
-            else max(1, min(6, int(raw_max_iter)))
+            else max(1, min(6, int(raw_iter)))
         )
     except ValueError:
-        max_iterations = 3
+        max_iter = 3
 
+    # SQLite path for saving chat history
     raw_db = os.getenv("CHECKPOINT_DB_PATH", "")
     if raw_db:
         db_path = Path(raw_db)
@@ -109,6 +106,6 @@ def load_config(
         provider=provider,
         api_key=api_key,
         model_name=model_name,
-        max_iterations=max_iterations,
+        max_iterations=max_iter,
         checkpoint_db_path=db_path,
     )

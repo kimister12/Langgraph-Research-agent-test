@@ -1,68 +1,68 @@
-# LangGraph Research Assistant Agent
+# Technical Write-Up: LangGraph Research Assistant Agent
 
-## 1. System Architecture
+## 1. Architecture Overview
 
-The Research Assistant is implemented as a cyclic, stateful graph (`StateGraph[ResearchState]`) using **LangGraph** and **Google Gemini (`gemini-3.8-flash`)**. Rather than relying on a single monolithic prompt loop, the system separates **strategic planning**, **iterative evidence gathering**, **fault-tolerant tool execution**, and **citation-grounded synthesis** across four distinct nodes and two conditional edges.
+This project is a stateful research assistant built with **Python** and **LangGraph**. Instead of putting everything into one big prompt, I split the workflow into **4 separate nodes** connected by **2 conditional edges**, with **SQLite** saving the conversation state after every step.
 
 ```mermaid
 flowchart LR
-    START((START)) --> P["1. Planner Node<br/>(Query Analysis & Plan)"]
-    P -- "route_after_planner:<br/>needs_external_research = True" --> R["2. Researcher Node<br/>(Tool Selection Loop)"]
-    P -- "route_after_planner:<br/>Follow-up / Empty Input" --> S["4. Responder Node<br/>(Cited Report Synthesis)"]
-    R -- "route_after_researcher:<br/>tool_calls & iter < max" --> T["3. Execute Tools Node<br/>(Resilient Runner + Source Parser)"]
-    T -- "ToolMessages + Sources" --> R
-    R -- "route_after_researcher:<br/>Complete or Max Iter" --> S
+    START((START)) --> P["1. Planner<br/>(Plan & Route)"]
+    P -- "Needs search" --> R["2. Researcher<br/>(Pick Tools)"]
+    P -- "Follow-up from memory" --> S["4. Responder<br/>(Cited Answer)"]
+    R -- "Tool call & under limit" --> T["3. Tool Executor<br/>(Run + Catch Errors)"]
+    T -- "Results + Sources" --> R
+    R -- "Done or max rounds" --> S
     S --> END((END))
 ```
 
-### Node & State Responsibilities
-- **Shared `ResearchState` (`src/state.py`):** Tracks `messages` (via LangGraph's `add_messages` reducer), `research_plan`, `sources` (via a custom deduplicating `merge_sources` reducer that preserves stable `[1]..[N]` citation IDs across turns), `iteration_count`, `errors`, and `execution_trace`.
-- **1. `planner` (`src/nodes.py`):** Inspects the user's prompt alongside conversation history and already-collected thread sources using `llm.with_structured_output(ResearchPlanSchema)` to decompose complex topics into targeted sub-queries—or bypasses search entirely when a follow-up question can be answered from memory.
-- **2. `researcher` (`src/nodes.py`):** Invokes `llm.bind_tools(...)` across three complementary tools: `retrieve_local_documents` (section-aware Okapi BM25 lexical search over `knowledge_base/`), `web_search` (live DuckDuckGo search with automatic Wikipedia REST fallback), and `arxiv_paper_search` (live academic preprints via the ArXiv XML API).
-- **3. `execute_tools` (`src/nodes.py`):** Custom resilient tool runner that wraps each tool call in structured exception handling, extracts verified URLs/URIs into `state["sources"]`, increments `iteration_count`, and converts failures into actionable diagnostic `ToolMessage`s instead of crashing the workflow.
-- **4. `responder` (`src/nodes.py`):** Synthesizes findings exclusively from conversation context and the numbered Verified Source Catalogue, enforcing inline `[n]` citations and a structured `### Sources` block.
-- **Persistence Layer (`src/graph.py`):** Uses `SqliteSaver` (`data/checkpoints.sqlite`) keyed by `thread_id` so conversations, plans, and accumulated sources persist across both turns and full application restarts.
+### What Each Part Does
+- **Shared State (`src/state.py`):** Holds `messages` (chat history), `research_plan`, `sources` (deduplicated links/files with fixed `[1]`, `[2]` numbers), `iteration_count`, `errors`, and `execution_trace`.
+- **1. `planner` (`src/nodes.py`):** Checks the latest user question against previous chat turns. If it's a new topic, it creates 1–3 search sub-queries. If it's a follow-up (like *"turn your last answer into a table"*), it routes directly to `responder` to save time and API calls.
+- **2. `researcher` (`src/nodes.py`):** Uses tool calling (`bind_tools`) to pick from 3 tools: `retrieve_local_documents` (BM25 search over `knowledge_base/`), `web_search` (DuckDuckGo with Wikipedia backup), and `arxiv_paper_search` (ArXiv with OpenAlex backup).
+- **3. `execute_tools` (`src/nodes.py`):** Runs the requested tools inside `try/except`, extracts returned URLs/file paths into `state["sources"]`, and turns any tool crash into a helpful error message so the researcher can switch to another tool instead of crashing.
+- **4. `responder` (`src/nodes.py`):** Writes the final Markdown answer using the collected sources and adds inline `[1]`, `[2]` citations plus a `### Sources` list.
+- **Persistence (`src/graph.py`):** Uses LangGraph's `SqliteSaver` (`data/checkpoints.sqlite`) keyed by `thread_id`, so chat history and sources stay saved even after refreshing the browser or restarting the app.
 
 ---
 
-## 2. Key Design Decisions and Trade-Offs
+## 2. Design Decisions and Trade-Offs
 
-1. **Hybrid Plan-First + Bounded ReAct Loop vs. Pure ReAct**
-   - *Decision:* Placed a dedicated `planner` node with a conditional fast-path edge ahead of the cyclic `researcher <-> execute_tools` loop, capped by `max_iterations = 3`.
-   - *Trade-Off:* Adds one lightweight structured LLM call on initial research turns (~0.7s latency with Gemini Flash), but eliminates two major failure modes of pure ReAct: (a) **goal drift** on multi-part prompts, and (b) **wasted tool calls/latency** on conversational follow-ups like *"Summarize your previous answer as a table"*, which route directly `planner -> responder`.
+1. **Adding a `planner` Node Before the Tool Loop**
+   - *Why:* In a basic ReAct loop, the AI sometimes forgets parts of a long question or runs unnecessary web searches on simple follow-up questions.
+   - *Trade-off:* It adds one extra LLM call on new topics, but follow-up questions become much faster because `route_after_planner` skips the search loop completely.
 
-2. **Custom `execute_tools` Node + Dedicated `sources` Channel vs. Prebuilt `ToolNode`**
-   - *Decision:* Implemented a custom `execute_tools_node` and `merge_sources` reducer rather than relying solely on `langgraph.prebuilt.ToolNode` and raw `ToolMessage` text.
-   - *Trade-Off:* Slightly more custom code (~90 lines), but provides deterministic URL extraction, automatic source deduplication across multi-turn sessions, and granular error recovery telemetry (`state["errors"]`) that can be surfaced directly in the Streamlit UI and CLI.
+2. **Custom `execute_tools` Node + Dedicated `sources` List**
+   - *Why:* Instead of relying only on LangGraph's default `ToolNode`, writing my own `execute_tools_node` and `merge_sources` reducer lets me pull out clean URLs, remove duplicates across turns, and keep citation numbers (`[1]`, `[2]`, ...) consistent.
+   - *Trade-off:* Slightly more code to maintain, but much better control over citations and error handling.
 
-3. **Zero-Dependency Okapi BM25 Local Retriever vs. Heavy Local Embedding Models**
-   - *Decision:* Built heading-aware (`##`) Markdown chunking paired with pure-Python Okapi BM25 + heading boost for `retrieve_local_documents`.
-   - *Trade-Off:* Pure lexical BM25 lacks dense paraphrase matching (e.g., matching synonyms with zero shared tokens), which is mitigated because the `planner` and `researcher` LLMs naturally expand domain keywords. In exchange, repository setup stays fast, deterministic, and free of multi-gigabyte PyTorch/FAISS wheel issues during evaluation.
+3. **Pure-Python BM25 for Local Documents vs. Vector Database**
+   - *Why:* I split Markdown files by `##` headings and scored them with Okapi BM25 in plain Python.
+   - *Trade-off:* Pure keyword search doesn't understand synonyms as well as dense embeddings, though the LLM's query planning helps cover that gap. In return, the project installs quickly on any laptop or Streamlit Cloud without heavy PyTorch or FAISS dependencies.
 
-4. **`SqliteSaver` Disk Checkpointing vs. `MemorySaver`**
-   - *Decision:* Used `SqliteSaver` as the default checkpointer (`MemorySaver` retained for fast unit tests).
-   - *Trade-Off:* Requires managing a thread-safe SQLite connection (`check_same_thread=False` for Streamlit reruns), but delivers genuine durable persistence across terminal invocations and browser reloads.
+4. **SQLite Checkpointer (`SqliteSaver`) vs. In-Memory (`MemorySaver`)**
+   - *Why:* `MemorySaver` wipes everything when the script stops. `SqliteSaver` saves threads to disk so users can refresh the page or switch between saved chats.
+   - *Trade-off:* Required configuring `check_same_thread=False` and `isolation_level=None` so Streamlit reruns can safely read and write to SQLite right away.
 
 ---
 
 ## 3. What I Would Improve With More Time
 
-1. **Hybrid Semantic + Lexical Retrieval with Cross-Encoder Reranking:** Combine dense embeddings (`gemini-embedding-001` + `sqlite-vec` or `Chroma`) with BM25 via Reciprocal Rank Fusion (RRF), plus PDF/DOCX ingestion with page-number metadata.
-2. **Parallel Sub-Query Fan-Out via LangGraph `Send` API:** Currently, multi-query research executes sequentially across 1–3 iterations; fanning independent `sub_queries` out to parallel worker subgraphs via LangGraph's map-reduce `Send` primitive would cut multi-hop latency by ~40%.
-3. **Dedicated Citation Verifier / Hallucination Critic Node:** Insert an automated `verifier` node after `responder` that cross-checks every `[n]` claim against the retrieved snippet and loops back for revision if unsupported claims are detected.
-4. **Token-Level Streaming & LangSmith Evaluation Harness:** Stream final synthesis tokens incrementally via `astream_events` and benchmark faithfulness and citation precision across a 50-question golden dataset.
+1. **Hybrid Search (Embeddings + BM25) & PDF Support:** Combine semantic embeddings with BM25 so local retrieval handles synonyms better, and allow uploading PDF/DOCX files with page-number citations.
+2. **Parallel Tool/Sub-Query Execution:** Run multiple sub-queries in parallel using LangGraph's `Send` API to cut waiting time on broad topics.
+3. **Citation Checker Node:** Add a quick verification step before `responder` finishes to double-check that every `[n]` citation actually matches the retrieved snippet.
+4. **Streaming Tokens & Eval Set:** Stream the final answer word-by-word in the UI and build a small evaluation script to measure citation accuracy automatically.
 
 ---
 
-## 4. One Challenge Faced and How I Solved It
+## 4. One Challenge I Faced and How I Solved It
 
-### Challenge: Multi-Turn Message-Sequence Corruption During Tool Failures & Iteration Caps
-While integrating cyclic tool calling with `ChatGoogleGenerativeAI` and `SqliteSaver`, I encountered a subtle state-persistence bug: Gemini strictly validates message turn ordering (`HumanMessage -> AIMessage(tool_calls) -> ToolMessage -> AIMessage`). Two edge cases broke subsequent turns in persisted threads:
-1. When `iteration_count` hit `max_iterations` while `researcher` still emitted `tool_calls`, routing directly to `responder` left an `AIMessage(tool_calls=[...])` in state **without** matching `ToolMessage` responses—causing Gemini to reject Turn 2 with an invalid message-sequence error.
-2. Conversely, when `researcher` finished gathering evidence and emitted a plain `AIMessage("Research complete")` followed immediately by `responder` emitting the final report `AIMessage`, two consecutive `AIMessage`s were persisted back-to-back.
+### Challenge: Broken Multi-Turn Chat History After Loop Limits & Tool Errors
+While testing multi-turn threads with Gemini and `SqliteSaver`, I hit a subtle bug: Gemini strictly checks the order of messages (`HumanMessage -> AIMessage(tool_calls) -> ToolMessage -> AIMessage`). Two situations broke Turn 2 in saved threads:
+1. If `researcher` hit `max_iterations` while still trying to make a tool call, routing straight to `responder` left an unanswered `tool_call` in SQLite—causing the next turn to fail.
+2. If `researcher` added a plain text message (*"Done researching"*) right before `responder` added the final answer, two `AIMessage`s ended up back-to-back in chat history.
 
 ### Solution
-I enforced strict message-history invariants across node boundaries in `src/nodes.py`:
-- **Pre-Call Iteration Guardrail:** `researcher_node` checks `if iteration >= max_iterations` *before* invoking the tool-bound model, transitioning cleanly to `responder` without appending unexecuted `tool_calls`.
-- **Clean Evidence Handoff:** When `researcher_node` confirms evidence sufficiency (`tool_calls == []`), it records completion in `execution_trace` without appending a redundant intermediate `AIMessage`, allowing `responder_node` to emit the single authoritative `AIMessage` for that turn.
-- **Structured Error `ToolMessage`s:** Whenever a tool fails (such as a simulated HTTP 504 timeout in `web_search`), `execute_tools_node` always returns a valid `ToolMessage` paired to the exact `tool_call_id` with recovery instructions, preserving valid message topology while allowing the agent to pivot seamlessly to `retrieve_local_documents` or `arxiv_paper_search`.
+I fixed both at the node level in `src/nodes.py`:
+- `researcher_node` checks `if iteration >= max_iterations` **before** calling the tool-bound model, so it never saves an unexecuted `tool_call`.
+- When `researcher_node` has enough info (`tool_calls == []`), it updates `execution_trace` without adding an extra `AIMessage`, leaving `responder_node` to write the single final reply for that turn.
+- Whenever a tool fails (like a simulated HTTP 504 timeout), `execute_tools_node` still returns a valid `ToolMessage` with the matching `tool_call_id` and a hint to use a backup tool, keeping the message history valid across turns.

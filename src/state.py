@@ -1,11 +1,6 @@
 """
-LangGraph State Schema and Custom Reducers for the Research Assistant Agent.
-
-Defines `ResearchState` with typed channels and custom reducer functions to:
-1. Append multi-turn chat messages cleanly (`add_messages`).
-2. Persist and deduplicate cited sources across turns (`merge_sources`).
-3. Track research plans, loop iteration counts, execution traces, and graceful
-   error recovery diagnostics.
+Shared state structure for the LangGraph workflow.
+Keeps track of messages, research plans, cited sources, errors, and step logs.
 """
 
 from __future__ import annotations
@@ -19,7 +14,7 @@ from pydantic import BaseModel, Field
 
 
 class SourceRecord(TypedDict, total=False):
-    """Structured representation of a single verifiable source citation."""
+    """One saved reference (web page, local doc section, or paper)."""
 
     citation_id: int
     title: str
@@ -29,29 +24,24 @@ class SourceRecord(TypedDict, total=False):
 
 
 class ResearchPlanSchema(BaseModel):
-    """Structured output schema produced by the Planner node."""
+    """Output format for the planner node."""
 
     needs_external_research: bool = Field(
         description=(
-            "True if tools (web search, local documents, or ArXiv) should be "
-            "called to gather new evidence. False ONLY if the user's request can "
-            "be fully answered from prior findings already in conversation memory "
-            "(e.g., summarizing, reformatting, or clarifying previous turns)."
+            "True if we need to run search tools. False if we can answer "
+            "directly from the chat history (like summarizing previous replies)."
         )
     )
     reasoning: str = Field(
-        description="Concise explanation of why external research is or is not required."
+        description="Short reason explaining the routing decision."
     )
     sub_queries: list[str] = Field(
         default_factory=list,
-        description="1 to 3 targeted search queries covering all aspects of the user's question.",
+        description="1 to 3 short search queries for the topic.",
     )
     recommended_tools: list[str] = Field(
         default_factory=list,
-        description=(
-            "Suggested tools to prioritize from: "
-            "['retrieve_local_documents', 'web_search', 'arxiv_paper_search']."
-        ),
+        description="Which tools to try: retrieve_local_documents, web_search, arxiv_paper_search.",
     )
 
 
@@ -60,75 +50,68 @@ def merge_sources(
     incoming: list[SourceRecord] | None,
 ) -> list[SourceRecord]:
     """
-    Custom LangGraph state reducer that deduplicates sources by canonical URL/URI
-    and assigns stable sequential `citation_id` numbers (`[1]`, `[2]`, ...) across
-    multiple conversation turns.
+    Combines old and new sources without duplicates.
+    Keeps the same citation numbers ([1], [2], ...) across multiple turns.
     """
-    base: list[SourceRecord] = list(existing or [])
-    updates: list[SourceRecord] = list(incoming or [])
+    saved: list[SourceRecord] = list(existing or [])
+    new_items: list[SourceRecord] = list(incoming or [])
 
-    # Support explicit state reset when starting a clean workspace
-    if any(item.get("__reset__") for item in updates):  # type: ignore[typeddict-item]
+    if any(item.get("__reset__") for item in new_items):  # type: ignore[typeddict-item]
         return []
 
-    seen_urls: dict[str, int] = {
-        str(src.get("url", "")).strip().lower(): idx
-        for idx, src in enumerate(base)
+    # Track URLs we already have so we don't add duplicates
+    url_index: dict[str, int] = {
+        str(src.get("url", "")).strip().lower(): i
+        for i, src in enumerate(saved)
         if src.get("url")
     }
 
-    for item in updates:
-        raw_url = str(item.get("url", "")).strip()
-        if not raw_url:
+    for item in new_items:
+        url = str(item.get("url", "")).strip()
+        if not url:
             continue
-        norm_url = raw_url.lower()
-        if norm_url in seen_urls:
-            # Keep existing citation_id stable across turns; refresh snippet if richer
-            existing_idx = seen_urls[norm_url]
-            if len(item.get("snippet", "")) > len(base[existing_idx].get("snippet", "")):
-                base[existing_idx] = {
-                    **base[existing_idx],
-                    "snippet": item.get("snippet", ""),
-                }
+
+        key = url.lower()
+        if key in url_index:
+            # Update snippet if the new one has more detail
+            idx = url_index[key]
+            if len(item.get("snippet", "")) > len(saved[idx].get("snippet", "")):
+                saved[idx] = {**saved[idx], "snippet": item.get("snippet", "")}
         else:
-            next_id = len(base) + 1
             record: SourceRecord = {
-                "citation_id": next_id,
+                "citation_id": len(saved) + 1,
                 "title": item.get("title", "Untitled Source"),
-                "url": raw_url,
+                "url": url,
                 "snippet": item.get("snippet", ""),
                 "source_type": item.get("source_type", "External Source"),
             }
-            seen_urls[norm_url] = len(base)
-            base.append(record)
+            url_index[key] = len(saved)
+            saved.append(record)
 
-    return base
+    return saved
 
 
 class ResearchState(TypedDict, total=False):
-    """
-    Shared state dictionary passed between all nodes in the LangGraph workflow.
-    Persisted across turns via `SqliteSaver` (or `MemorySaver` in unit tests).
-    """
+    """Main state dictionary passed between all LangGraph nodes."""
 
-    # Full multi-turn conversation & tool message history
+    # Chat messages (LangGraph appends new messages automatically via add_messages)
     messages: Annotated[list[BaseMessage], add_messages]
 
-    # Latest user input extracted at the start of the turn
+    # Latest question from the user
     current_query: str
 
-    # Structured plan generated by the `planner` node
+    # Plan created by the planner node
     research_plan: dict[str, Any]
 
-    # Cumulative deduplicated source registry across the conversation thread
+    # Saved sources across turns (deduplicated via merge_sources)
     sources: Annotated[list[SourceRecord], merge_sources]
 
-    # Per-turn tool execution loop counter & safety cap
+    # Loop counter so the agent stops after max_iterations
     iteration_count: int
     max_iterations: int
 
-    # Gracefully captured tool/API errors during the current turn
+    # Any tool or API errors caught during this turn
     errors: list[str]
 
-    # Step-by-step execution trace for UI/CLI observability
+    # Log of which nodes ran, shown in the UI/CLI
     execution_trace: list[dict[str, Any]]
