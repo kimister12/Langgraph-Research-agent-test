@@ -123,4 +123,3 @@ python -m pytest -v
 
 ## 📄 Documentation
 - **[1–2 Page Technical Write-Up (`docs/TECHNICAL_WRITEUP.md`)](docs/TECHNICAL_WRITEUP.md)** — Graph architecture diagram, design decisions & trade-offs, future improvements, and key engineering challenge solved.
-- **[Demo Walkthrough Guide (`docs/DEMO_GUIDE.md`)](docs/DEMO_GUIDE.md)** — Structured multi-turn scenario showcasing multi-tool calls, persistent memory, and fault tolerance.
