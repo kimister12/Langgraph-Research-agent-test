@@ -45,7 +45,6 @@ flowchart TD
 │   └── 04_small_language_models_and_cost_optimization.md
 ├── docs/
 │   ├── TECHNICAL_WRITEUP.md      # 1–2 page architecture & design trade-off write-up
-│   └── DEMO_GUIDE.md             # Step-by-step walkthrough for live/video demonstration
 └── tests/
     └── test_agent.py             # Automated pytest suite verifying routing, SQLite persistence & error recovery
 ```
