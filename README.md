@@ -6,21 +6,6 @@ The agent decomposes complex research topics, dynamically orchestrates three com
 
 ---
 
-## ✅ Assessment Requirements Traceability
-
-| Requirement | Implementation Details | Key File(s) |
-| :--- | :--- | :--- |
-| **Take a research topic as input** | Interactive **Streamlit Web UI** (`app.py`) and **Rich CLI** (`cli.py`) supporting open-ended research & follow-ups | `app.py`, `cli.py` |
-| **Use at least 2 tools** | **3 integrated `@tool` functions**: `web_search` (DuckDuckGo + Wikipedia fallback), `retrieve_local_documents` (section-aware BM25 over `knowledge_base/`), and `arxiv_paper_search` | `src/tools.py` |
-| **At least 3 distinct LangGraph nodes** | **4 specialized nodes**: `planner`, `researcher`, `execute_tools`, and `responder` | `src/nodes.py`, `src/graph.py` |
-| **Conditional edges on agent decisions** | **2 conditional edges**: `route_after_planner` (external research vs. memory fast-path) and `route_after_researcher` (iterative tool loop vs. synthesis with `max_iterations` cap) | `src/nodes.py`, `src/graph.py` |
-| **Maintain & persist state across turns** | Typed `ResearchState` (`add_messages` + custom deduplicating `merge_sources` reducer) persisted on disk via `SqliteSaver` (`data/checkpoints.sqlite`) keyed by `thread_id` | `src/state.py`, `src/graph.py` |
-| **Provide sources for answers** | Dedicated `sources` state registry with stable sequential IDs (`[1]`, `[2]`), inline citations, and a structured `### Sources` reference block | `src/state.py`, `src/nodes.py` |
-| **Handle error cases gracefully** | Resilient `execute_tools_node` catches timeouts/exceptions without crashing, logs diagnostics in `state["errors"]`, and lets `researcher` pivot to healthy backup tools (testable via 1-click UI toggle or `--simulate-error`) | `src/nodes.py`, `src/tools.py` |
-| **Brief 1–2 Page Write-up** | Architecture diagram, design trade-offs, future roadmap, and engineering challenge solved | [`docs/TECHNICAL_WRITEUP.md`](docs/TECHNICAL_WRITEUP.md) |
-
----
-
 ## 🏗️ LangGraph Architecture
 
 ```mermaid
